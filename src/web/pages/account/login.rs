@@ -176,7 +176,7 @@ async fn route_login(
 				.users
 				.check_password(&user_id, &form.password)
 				.await
-				.map(|()| user_id),
+				.map(|_| user_id),
 			| (None, Some(identifier)) =>
 				handle_login(&services, &identifier, &form.password).await,
 			| (None, None) => {

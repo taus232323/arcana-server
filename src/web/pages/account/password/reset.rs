@@ -183,7 +183,7 @@ async fn route_reset_password_validate(
 
 	let Some(form) = form else {
 		return response!(ResetPasswordValidate::new(
-			context,
+			context.clone(),
 			ResetPasswordValidateBody::ValidationPending {
 				form: ResetPasswordForm::build(context),
 			},
@@ -192,7 +192,7 @@ async fn route_reset_password_validate(
 
 	if let Err(errors) = form.validate() {
 		return response!(ResetPasswordValidate::new(
-			context,
+			context.clone(),
 			ResetPasswordValidateBody::ValidationPending {
 				form: ResetPasswordForm::with_errors(context, errors),
 			},
@@ -208,7 +208,7 @@ async fn route_reset_password_validate(
 				ValidationError::new("malformed").with_message(err.message().into()),
 			);
 			return response!(ResetPasswordValidate::new(
-				context,
+				context.clone(),
 				ResetPasswordValidateBody::ValidationPending {
 					form: ResetPasswordForm::with_errors(context, errors),
 				},
@@ -227,7 +227,7 @@ async fn route_reset_password_validate(
 			ValidationError::new("invalid").with_message(message.to_string().into()),
 		);
 		return response!(ResetPasswordValidate::new(
-			context,
+			context.clone(),
 			ResetPasswordValidateBody::ValidationPending {
 				form: ResetPasswordForm::with_errors(context, errors),
 			},
@@ -246,7 +246,7 @@ async fn route_reset_password_validate(
 				ValidationError::new("invalid").with_message(message.to_string().into()),
 			);
 			return response!(ResetPasswordValidate::new(
-				context,
+				context.clone(),
 				ResetPasswordValidateBody::ValidationPending {
 					form: ResetPasswordForm::with_errors(context, errors),
 				},

@@ -227,7 +227,7 @@ async fn route_change_password_validate(
 
 	let Some(form) = form else {
 		return response!(ChangePassword::new(
-			context,
+			context.clone(),
 			user_card,
 			ChangePasswordBody::CodePending {
 				email: pending.email,
@@ -247,7 +247,7 @@ async fn route_change_password_validate(
 			ValidationError::new("invalid").with_message(message.to_string().into()),
 		);
 		return response!(ChangePassword::new(
-			context,
+			context.clone(),
 			user_card,
 			ChangePasswordBody::CodePending {
 				email: pending.email,
