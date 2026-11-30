@@ -25,6 +25,7 @@ use serde_json::{
 	value::{RawValue as RawJsonValue, to_raw_value as to_raw_json_value},
 };
 
+use super::test_utils::not_rejected;
 use crate::{
 	matrix::{Event, Pdu, pdu::EventHash},
 	state_res::{self as state_res, Error, Result, StateMap},
@@ -78,6 +79,7 @@ fn resolution_shallow_auth_chain(c: &mut test::Bencher) {
 			&auth_chain_sets,
 			&fetch,
 			&exists,
+			&not_rejected,
 		)
 		.await
 		{
@@ -151,6 +153,7 @@ fn resolve_deeper_event_set(c: &mut test::Bencher) {
 			&auth_chain_sets,
 			&fetch,
 			&exists,
+			&not_rejected,
 		)
 		.await
 		{
@@ -221,8 +224,9 @@ impl<E: Event + Clone> TestStore<E> {
 	) -> Result<Vec<OwnedEventId>> {
 		let mut auth_chain_sets = vec![];
 		for ids in event_ids {
-			// TODO state store `auth_event_ids` returns self in the event ids list
-			// when an event returns `auth_event_ids` self is not contained
+			// TODO state store `auth_event_ids` returns self in the event ids
+			// list when an event returns `auth_event_ids` self is not
+			// contained
 			let chain = self
 				.auth_event_ids(room_id, ids)?
 				.into_iter()
@@ -318,7 +322,7 @@ impl TestStore<Pdu> {
 			.iter()
 			.map(|ev| {
 				(
-					(ev.event_type().clone().into(), ev.state_key().unwrap().into()),
+					(ev.event_type().to_string().into(), ev.state_key().unwrap().into()),
 					ev.event_id().to_owned(),
 				)
 			})
@@ -328,7 +332,7 @@ impl TestStore<Pdu> {
 			.iter()
 			.map(|ev| {
 				(
-					(ev.event_type().clone().into(), ev.state_key().unwrap().into()),
+					(ev.event_type().to_string().into(), ev.state_key().unwrap().into()),
 					ev.event_id().to_owned(),
 				)
 			})
@@ -338,7 +342,7 @@ impl TestStore<Pdu> {
 			.iter()
 			.map(|ev| {
 				(
-					(ev.event_type().clone().into(), ev.state_key().unwrap().into()),
+					(ev.event_type().to_string().into(), ev.state_key().unwrap().into()),
 					ev.event_id().to_owned(),
 				)
 			})
@@ -414,6 +418,7 @@ where
 		content,
 		origin: None,
 		redacts: None,
+		sticky: None,
 		unsigned: None,
 		auth_events,
 		prev_events,

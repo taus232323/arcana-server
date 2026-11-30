@@ -6,12 +6,9 @@ use conduwuit_core::{
 	debug_warn, err,
 	log::{ConsoleFormat, ConsoleWriter, LogLevelReloadHandles, capture, fmt_span},
 	result::UnwrapOrErr,
-	warn,
 };
 #[cfg(feature = "otlp_telemetry")]
 use opentelemetry::trace::TracerProvider;
-#[cfg(feature = "otlp_telemetry")]
-use opentelemetry_otlp::WithExportConfig;
 use tracing_subscriber::{EnvFilter, Layer, Registry, fmt, layer::SubscriberExt, reload};
 
 #[cfg(feature = "perf_measurements")]
@@ -63,10 +60,18 @@ pub(crate) fn init(
 
 	#[cfg(feature = "sentry_telemetry")]
 	let subscriber = {
+		use tracing::Level;
+		use tracing_subscriber::filter::{LevelFilter, filter_fn};
+
 		let sentry_filter = EnvFilter::try_new(&config.sentry_filter)
 			.map_err(|e| err!(Config("sentry_filter", "{e}.")))?;
 
-		let sentry_layer = sentry_tracing::layer();
+		let sentry_layer = sentry_tracing::SpanLayer::new()
+			.with_filter(LevelFilter::INFO)
+			.and_then(sentry_tracing::BreadcrumbLayer::new().with_filter(filter_fn(|metadata| {
+				matches!(*metadata.level(), Level::WARN | Level::INFO)
+			})))
+			.and_then(sentry_tracing::ErrorLayer::new().with_filter(LevelFilter::ERROR));
 		let (sentry_reload_filter, sentry_reload_handle) = reload::Layer::new(sentry_filter);
 
 		reload_handles.add("sentry", Box::new(sentry_reload_handle));
@@ -83,34 +88,17 @@ pub(crate) fn init(
 				opentelemetry_sdk::propagation::TraceContextPropagator::new(),
 			);
 
-			let exporter = match config.otlp_protocol.as_str() {
-				| "grpc" => opentelemetry_otlp::SpanExporter::builder()
-					.with_tonic()
-					.with_protocol(opentelemetry_otlp::Protocol::Grpc) // TODO: build from env when 0.32 is released
-					.build()
-					.expect("Failed to create OTLP gRPC exporter"),
-				| "http" => opentelemetry_otlp::SpanExporter::builder()
-					.with_http()
-					.build()
-					.expect("Failed to create OTLP HTTP exporter"),
-				| protocol => {
-					warn!(
-						"Invalid OTLP protocol '{}', falling back to HTTP. Valid options are \
-						 'http' or 'grpc'.",
-						protocol
-					);
-					opentelemetry_otlp::SpanExporter::builder()
-						.with_http()
-						.build()
-						.expect("Failed to create OTLP HTTP exporter")
-				},
-			};
+			let exporter = opentelemetry_otlp::SpanExporter::builder()
+				.build()
+				.expect("Failed to create OTLP span exporter");
 
 			let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+				.with_resource(crate::metrics::resource(config))
 				.with_batch_exporter(exporter)
 				.build();
+			opentelemetry::global::set_tracer_provider(provider.clone());
 
-			let tracer = provider.tracer(conduwuit_core::name());
+			let tracer = provider.tracer(conduwuit_core::BRANDING);
 
 			let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
 
@@ -154,8 +142,8 @@ pub(crate) fn init(
 	let ret = (reload_handles, flame_guard, cap_state);
 
 	// Enable the tokio console. This is slightly kludgy because we're judggling
-	// compile-time and runtime conditions to elide it, each of those changing the
-	// subscriber's type.
+	// compile-time and runtime conditions to elide it, each of those changing
+	// the subscriber's type.
 	let (console_enabled, console_disabled_reason) = tokio_console_enabled(config);
 	#[cfg(all(feature = "tokio_console", tokio_unstable))]
 	if console_enabled {
@@ -169,8 +157,8 @@ pub(crate) fn init(
 
 	set_global_default(subscriber);
 
-	// If there's a reason the tokio console was disabled when it might be desired
-	// we output that here after initializing logging
+	// If there's a reason the tokio console was disabled when it might be
+	// desired we output that here after initializing logging
 	if !console_enabled && !console_disabled_reason.is_empty() {
 		debug_warn!("{console_disabled_reason}");
 	}

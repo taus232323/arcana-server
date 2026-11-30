@@ -21,6 +21,14 @@ Dockerfile*
 .env
 .gitignore
 
+# Keep deployment credentials out of the build context.
+deploy/livekit.yaml
+deploy/sygnal/apns.env
+deploy/sygnal/apns.p8
+deploy/sygnal/service-account.json
+deploy/sygnal/*-firebase-adminsdk-*.json
+deploy/sygnal/AuthKey_*.p8
+
 # Toml files
 rustfmt.toml
 

@@ -1,30 +1,30 @@
 use std::time::Duration;
 
 use axum::{Json, extract::State};
-use axum_client_ip::ClientIp;
 use conduwuit::{
 	Err, Error, Result, debug, err, info,
-	utils::{self, ReadyExt, hash, stream::BroadbandExt},
+	utils::{self, ReadyExt, stream::BroadbandExt},
 	warn,
 };
-use conduwuit_core::{debug_error, debug_warn};
 use conduwuit_service::Services;
 use futures::StreamExt;
 use lettre::{Address, message::Mailbox};
 use ruma::{
 	OwnedClientSecret, OwnedDeviceId, OwnedSessionId, OwnedUserId, UserId,
-	api::client::{
+	api::{
+		client::session::{get_login_token, logout, logout_all},
 		error::ErrorKind,
-		session::{get_login_token, logout, logout_all},
 	},
 };
 use serde::{Deserialize, Serialize};
-use service::mailer::messages;
-use service::uiaa::Identity;
 use serde_json::json;
+use service::{
+	mailer::messages,
+	users::{AccountStatus, DeviceToken, PreviousTokenAction},
+};
 
-use super::{DEVICE_ID_LENGTH, TOKEN_LENGTH};
-use crate::Ruma;
+use super::DEVICE_ID_LENGTH;
+use crate::{Ruma, client_ip::ClientIp};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct LoginResponse {
@@ -99,107 +99,14 @@ async fn email_for_login(services: &Services, user_id: &UserId) -> Result<Addres
 pub(crate) async fn password_login(
 	services: &Services,
 	user_id: &UserId,
-	lowercased_user_id: &UserId,
+	_lowercased_user_id: &UserId,
 	password: &str,
 ) -> Result<OwnedUserId> {
-	// Restrict login to accounts only of type 'password', including untyped
-	// legacy accounts which are equivalent to 'password'.
-	if services
-		.users
-		.origin(user_id)
-		.await
-		.is_ok_and(|origin| origin != "password")
-	{
-		return Err!(Request(Forbidden("Account does not permit password login.")));
-	}
-
-	let (hash, user_id) = match services.users.password_hash(user_id).await {
-		| Ok(hash) => (hash, user_id),
-		| Err(_) => services
-			.users
-			.password_hash(lowercased_user_id)
-			.await
-			.map(|hash| (hash, lowercased_user_id))
-			.map_err(|_| err!(Request(Forbidden("Invalid identifier or password."))))?,
-	};
-
-	if hash.is_empty() {
-		return Err!(Request(UserDeactivated("The user has been deactivated")));
-	}
-
-	hash::verify_password(password, &hash)
-		.inspect_err(|e| debug_error!("{e}"))
-		.map_err(|_| err!(Request(Forbidden("Invalid identifier or password."))))?;
-
-	Ok(user_id.to_owned())
+	// check_password also accepts the lowercased legacy user id.
+	services.users.check_password(user_id, password).await
 }
 
-/// Authenticates the given user through the configured LDAP server.
-///
-/// Creates the user if the user is found in the LDAP and do not already have an
-/// account.
-#[tracing::instrument(skip_all, fields(%user_id), name = "ldap", level = "debug")]
-pub(super) async fn ldap_login(
-	services: &Services,
-	user_id: &UserId,
-	lowercased_user_id: &UserId,
-	password: &str,
-) -> Result<OwnedUserId> {
-	let (user_dn, is_ldap_admin) = match services.config.ldap.bind_dn.as_ref() {
-		| Some(bind_dn) if bind_dn.contains("{username}") =>
-			(bind_dn.replace("{username}", lowercased_user_id.localpart()), None),
-		| _ => {
-			debug!("Searching user in LDAP");
-
-			let dns = services.users.search_ldap(user_id).await?;
-			if dns.len() >= 2 {
-				return Err!(Ldap("LDAP search returned two or more results"));
-			}
-
-			let Some((user_dn, is_admin)) = dns.first() else {
-				return password_login(services, user_id, lowercased_user_id, password).await;
-			};
-
-			(user_dn.clone(), *is_admin)
-		},
-	};
-
-	let user_id = services
-		.users
-		.auth_ldap(&user_dn, password)
-		.await
-		.map(|()| lowercased_user_id.to_owned())?;
-
-	// LDAP users are automatically created on first login attempt. This is a very
-	// common feature that can be seen on many services using a LDAP provider for
-	// their users (synapse, Nextcloud, Jellyfin, ...).
-	//
-	// LDAP users are crated with a dummy password but non empty because an empty
-	// password is reserved for deactivated accounts. The conduwuit password field
-	// will never be read to login a LDAP user so it's not an issue.
-	if !services.users.exists(lowercased_user_id).await {
-		services
-			.users
-			.create(lowercased_user_id, Some("*"), Some("ldap"))
-			.await?;
-	}
-
-	// Only sync admin status if LDAP can actually determine it.
-	// None means LDAP cannot determine admin status (manual config required).
-	if let Some(is_ldap_admin) = is_ldap_admin {
-		let is_conduwuit_admin = services.admin.user_is_admin(lowercased_user_id).await;
-
-		if is_ldap_admin && !is_conduwuit_admin {
-			Box::pin(services.admin.make_user_admin(lowercased_user_id)).await?;
-		} else if !is_ldap_admin && is_conduwuit_admin {
-			Box::pin(services.admin.revoke_admin(lowercased_user_id)).await?;
-		}
-	}
-
-	Ok(user_id)
-}
-
-pub(crate) async fn handle_login(
+pub async fn handle_login(
 	services: &Services,
 	login: &str,
 	password: &str,
@@ -211,7 +118,8 @@ pub(crate) async fn handle_login(
 			.get_localpart_for_email(<Address as AsRef<str>>::as_ref(&email))
 			.await
 			.ok_or_else(|| err!(Request(Forbidden("Invalid identifier or password"))))?
-	} else if let Ok(user_id) = UserId::parse_with_server_name(login, &services.config.server_name)
+	} else if let Ok(user_id) =
+		UserId::parse_with_server_name(login, &services.config.server_name)
 	{
 		user_id.localpart().to_owned()
 	} else {
@@ -237,18 +145,7 @@ pub(crate) async fn handle_login(
 		return Err!(Request(Forbidden("This account is not permitted to log in.")));
 	}
 
-	if cfg!(feature = "ldap") && services.config.ldap.enable {
-		match Box::pin(ldap_login(services, &user_id, &user_id, password)).await {
-			| Ok(user_id) => Ok(user_id),
-			| Err(err) if services.config.ldap.ldap_only => Err(err),
-			| Err(err) => {
-				debug_warn!("{err}");
-				password_login(services, &user_id, &user_id, password).await
-			},
-		}
-	} else {
-		password_login(services, &user_id, &user_id, password).await
-	}
+	password_login(services, &user_id, &user_id, password).await
 }
 
 async fn resolve_login_user_id(services: &Services, user_id: &UserId) -> OwnedUserId {
@@ -258,10 +155,8 @@ async fn resolve_login_user_id(services: &Services, user_id: &UserId) -> OwnedUs
 	)
 	.unwrap();
 
-	if services.users.exists(&lowercased_user_id).await {
+	if !matches!(services.users.status(&lowercased_user_id).await, AccountStatus::NotFound) {
 		lowercased_user_id.to_owned()
-	} else if services.users.exists(user_id).await {
-		user_id.to_owned()
 	} else {
 		user_id.to_owned()
 	}
@@ -301,9 +196,7 @@ pub(crate) async fn login_route(
 	}
 
 	if body.sid.is_some() || body.token.is_some() {
-		return Err!(Request(InvalidParam(
-			"Both sid and token are required to finish login"
-		)));
+		return Err!(Request(InvalidParam("Both sid and token are required to finish login")));
 	}
 
 	if !services.threepid.email_requirement().may_change() {
@@ -329,10 +222,7 @@ pub(crate) async fn login_route(
 		.threepid
 		.send_validation_code_email(
 			Mailbox::new(None, email.clone()),
-			|verification_code| messages::LoginCode {
-				user_id: &user_id,
-				verification_code,
-			},
+			|verification_code| messages::LoginCode { user_id: &user_id, verification_code },
 			&body
 				.client_secret
 				.parse::<OwnedClientSecret>()
@@ -421,24 +311,28 @@ async fn complete_login(
 		services
 			.users
 			.all_device_ids(&user_id)
-			.ready_any(|v| v == provided_device_id)
+			.ready_any(|v| v == *provided_device_id)
 			.await
 	} else {
 		false
 	};
 
 	let device_id = device_id.unwrap_or_else(|| utils::random_string(DEVICE_ID_LENGTH).into());
-	let token = services.users.generate_unique_token().await;
+	let access_token = DeviceToken::new_random();
+	let token = access_token.clone().into_token();
 
 	if device_exists {
-		services.users.set_token(&user_id, &device_id, &token).await?;
+		services
+			.users
+			.set_token(&user_id, &device_id, access_token, PreviousTokenAction::Clear)
+			.await?;
 	} else {
 		services
 			.users
 			.create_device(
 				&user_id,
-				&device_id,
-				&token,
+				Some(device_id.clone()),
+				Some(access_token),
 				initial_device_display_name,
 				Some(client.clone()),
 			)
@@ -470,21 +364,21 @@ pub(crate) async fn login_token_route(
 		return Err!(Request(Forbidden("Login via an existing session is not enabled")));
 	}
 
-	let sender_user = body.sender_user();
+	let sender_user = body.identity.expect_sender_user()?;
 
 	// Prompt the user to confirm with their password using UIAA
 	let _ = services
 		.uiaa
-		.authenticate_password(&body.auth, Some(Identity::from_user_id(sender_user)))
+		.authenticate_password(&body.auth, sender_user, body.identity.sender_device(), None)
 		.await?;
 
-	let login_token = utils::random_string(TOKEN_LENGTH);
+	let login_token = DeviceToken::new_random().into_token();
 	let expires_in = services.users.create_login_token(sender_user, &login_token);
 
-	Ok(get_login_token::v1::Response {
-		expires_in: Duration::from_millis(expires_in),
+	Ok(get_login_token::v1::Response::new(
+		Duration::from_millis(expires_in),
 		login_token,
-	})
+	))
 }
 
 /// # `POST /_matrix/client/v3/logout`
@@ -502,7 +396,8 @@ pub(crate) async fn logout_route(
 	ClientIp(client): ClientIp,
 	body: Ruma<logout::v3::Request>,
 ) -> Result<logout::v3::Response> {
-	let (sender_user, sender_device) = body.sender();
+	let sender_user = body.identity.expect_sender_user()?;
+	let sender_device = body.identity.expect_sender_device()?;
 	services
 		.users
 		.remove_device(sender_user, sender_device)
@@ -510,7 +405,6 @@ pub(crate) async fn logout_route(
 	services
 		.pusher
 		.get_pushkeys(sender_user)
-		.map(ToOwned::to_owned)
 		.broad_filter_map(async |pushkey| {
 			services
 				.pusher
@@ -548,17 +442,19 @@ pub(crate) async fn logout_all_route(
 	ClientIp(client): ClientIp,
 	body: Ruma<logout_all::v3::Request>,
 ) -> Result<logout_all::v3::Response> {
-	let sender_user = body.sender_user();
+	let sender_user = body.identity.expect_sender_user()?;
 	services
 		.users
 		.all_device_ids(sender_user)
-		.for_each(|device_id| services.users.remove_device(sender_user, device_id))
+		.for_each(async |device_id| {
+			services.users.remove_device(sender_user, &device_id).await;
+		})
 		.await;
 	services
 		.pusher
 		.get_pushkeys(sender_user)
 		.for_each(async |pushkey| {
-			services.pusher.delete_pusher(sender_user, pushkey).await;
+			services.pusher.delete_pusher(sender_user, &pushkey).await;
 		})
 		.await;
 

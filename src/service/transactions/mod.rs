@@ -14,7 +14,7 @@ use database::{Handle, Map};
 use ruma::{
 	DeviceId, OwnedServerName, OwnedTransactionId, TransactionId, UserId,
 	api::{
-		client::error::ErrorKind::LimitExceeded,
+		error::{ErrorKind::LimitExceeded, LimitExceededErrorData},
 		federation::transactions::send_transaction_message,
 	},
 };
@@ -32,12 +32,14 @@ pub enum TransactionError {
 	/// Server is shutting down - the sender should retry the entire
 	/// transaction.
 	ShuttingDown,
+	Unexpected,
 }
 
 impl fmt::Display for TransactionError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			| Self::ShuttingDown => write!(f, "Server is shutting down"),
+			| Self::Unexpected => write!(f, "Unhandled internal server error"),
 		}
 	}
 }
@@ -141,7 +143,7 @@ impl Service {
 	) {
 		let mut key = user_id.as_bytes().to_vec();
 		key.push(0xFF);
-		key.extend_from_slice(device_id.map(DeviceId::as_bytes).unwrap_or_default());
+		key.extend_from_slice(device_id.map_or_default(DeviceId::as_bytes));
 		key.push(0xFF);
 		key.extend_from_slice(txn_id.as_bytes());
 
@@ -184,7 +186,7 @@ impl Service {
 				"Got concurrent transaction request from an origin with an active transaction"
 			);
 			return Err(Error::BadRequest(
-				LimitExceeded { retry_after: None },
+				LimitExceeded(LimitExceededErrorData::default()),
 				"Still processing another transaction from this origin",
 			));
 		}
@@ -196,7 +198,8 @@ impl Service {
 			&& let active_count = state
 				.values()
 				.filter(|v| matches!(v, TxnState::Active(_)))
-				.count() && active_count >= max_active_txns
+				.count()
+			&& active_count >= max_active_txns
 		{
 			warn!(
 				active = active_count,
@@ -204,7 +207,7 @@ impl Service {
 				"Server is overloaded, dropping incoming transaction"
 			);
 			return Err(Error::BadRequest(
-				LimitExceeded { retry_after: None },
+				LimitExceeded(LimitExceededErrorData::default()),
 				"Server is overloaded, try again later",
 			));
 		}
@@ -229,8 +232,8 @@ impl Service {
 
 		let mut state = self.federation_txn_state.write();
 
-		// Explicitly set cached first so there is no gap where receivers get a closed
-		// channel
+		// Explicitly set cached first so there is no gap where receivers get a
+		// closed channel
 		state.insert(
 			key,
 			TxnState::Cached(CachedTxnResponse {
@@ -315,7 +318,7 @@ impl Service {
 					| TxnState::Active(_) => None,
 				})
 				.collect();
-			cached_entries.sort_by(|a, b| a.1.cmp(&b.1));
+			cached_entries.sort_by_key(|a| a.1);
 
 			// Remove the oldest cached entries to get under the limit
 			for (key, _) in cached_entries.into_iter().take(excess) {

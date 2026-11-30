@@ -1,98 +1,123 @@
+import { normalizeImagePath } from '@rspress/core/runtime';
+
+<div align="center">
+
+<img src={normalizeImagePath("/assets/logo.svg")} width="150"/>
+
 # Continuwuity
 
-## A community-driven [Matrix](https://matrix.org/) homeserver in Rust
+</div>
 
-[![Chat on Matrix](https://img.shields.io/matrix/continuwuity%3Acontinuwuity.org?server_fqdn=matrix.continuwuity.org&fetchMode=summary&logo=matrix)](https://matrix.to/#/#continuwuity:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org) [![Join the space](https://img.shields.io/matrix/space%3Acontinuwuity.org?server_fqdn=matrix.continuwuity.org&fetchMode=summary&logo=matrix&label=space)](https://matrix.to/#/#space:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org)
+## What is Continuwuity?
 
-[continuwuity] is a Matrix homeserver written in Rust.
-It's the official community continuation of the [conduwuit](https://github.com/girlbossceo/conduwuit) homeserver.
+Continuwuity is a Matrix homeserver. [Matrix] is an open chat network that lets anyone talk to anyone, no matter what server or address they use, like email.
 
-[![forgejo.ellis.link](https://img.shields.io/badge/Ellis%20Git-main+packages-green?style=flat&logo=forgejo&labelColor=fff)](https://forgejo.ellis.link/continuwuation/continuwuity) [![Stars](https://forgejo.ellis.link/continuwuation/continuwuity/badges/stars.svg?style=flat)](https://forgejo.ellis.link/continuwuation/continuwuity/stars) [![Issues](https://forgejo.ellis.link/continuwuation/continuwuity/badges/issues/open.svg?style=flat)](https://forgejo.ellis.link/continuwuation/continuwuity/issues?state=open) [![Pull Requests](https://forgejo.ellis.link/continuwuation/continuwuity/badges/pulls/open.svg?style=flat)](https://forgejo.ellis.link/continuwuation/continuwuity/pulls?state=open)
+Continuwuity receives and keeps track of all your messages, and delivers what you send to the right people.
 
-[![GitHub](https://img.shields.io/badge/GitHub-mirror-blue?style=flat&logo=github&labelColor=fff&logoColor=24292f)](https://github.com/continuwuity/continuwuity) [![Stars](https://img.shields.io/github/stars/continuwuity/continuwuity?style=flat)](https://github.com/continuwuity/continuwuity/stargazers)
+[Matrix]: https://matrix.org
 
-[![GitLab](https://img.shields.io/badge/GitLab-mirror-blue?style=flat&logo=gitlab&labelColor=fff)](https://gitlab.com/continuwuity/continuwuity) [![Stars](https://img.shields.io/gitlab/stars/continuwuity/continuwuity?style=flat)](https://gitlab.com/continuwuity/continuwuity/-/starrers)
+## Why is Continuwuity different?
 
-[![Codeberg](https://img.shields.io/badge/Codeberg-mirror-2185D0?style=flat&logo=codeberg&labelColor=fff)](https://codeberg.org/continuwuity/continuwuity) [![Stars](https://codeberg.org/continuwuity/continuwuity/badges/stars.svg?style=flat)](https://codeberg.org/continuwuity/continuwuity/stars)
+Continuwuity is light and fast, using a fraction of the resources of other major homeservers. It's also simple to set up, and secure by default.
 
-## Why does this exist?
+We are a community-run project, made up of friendly and diverse people. Everything is built by people who care about the project volunteering their free time.
 
-The original conduwuit project has been archived and is no longer maintained. Rather than letting this Rust-based Matrix homeserver disappear, a group of community contributors have forked the project to continue its development, fix outstanding issues, and add new features.
+## Deploying Continuwuity
 
-We aim to provide a stable, well-maintained alternative for current conduwuit users and welcome newcomers seeking a lightweight, efficient Matrix homeserver.
+Head over to the [**Deploying chapter**](./deploying.mdx) to get started.
 
-## Who are we?
+## Try it out!
 
-We are a group of Matrix enthusiasts, developers and system administrators who have used conduwuit and believe in its potential. Our team includes both previous
-contributors to the original project and new developers who want to help maintain and improve this important piece of Matrix infrastructure.
+If you want to try it out as a user, we have some [partnered homeservers](./community/ops-guidelines.mdx) you can use:
 
-We operate as an open community project, welcoming contributions from anyone interested in improving continuwuity.
+**`federated.nexus`** - A community resource hosting multiple FOSS (especially federated) services.
+- Go to https://federated.nexus, click on "Apply to Join", and follow the prompts.
+- Once your request has been accepted, you will receive an email with your username and password, which you can use to sign in from any Matrix client.
+- Remember to change your password after logging in!
 
-## What is Matrix?
+**`continuwuity.rocks`** - the demo server, run by us.
+- Sign up using any Matrix client, or via this [convenient link][cinny-register] for Cinny.
 
-[Matrix](https://matrix.org) is an open, federated, and extensible network for
-decentralized communication. Users from any Matrix homeserver can chat with users from all
-other homeservers over federation. Matrix is designed to be extensible and built on top of.
-You can even use bridges such as Matrix Appservices to communicate with users outside of Matrix, like a community on Discord.
+[cinny-register]: https://app.cinny.in/register/continuwuity.rocks
 
-## What are the project's goals?
+## Donate to us {#donate}
 
-continuwuity aims to:
+If you like what we're doing, consider donating to our Open Collective via the button below!
 
-- Maintain a stable, reliable Matrix homeserver implementation in Rust
-- Improve compatibility and specification compliance with the Matrix protocol
-- Fix bugs and performance issues from the original conduwuit
-- Add missing features needed by homeserver administrators
-- Provide comprehensive documentation and easy deployment options
-- Create a sustainable development model for long-term maintenance
-- Keep a lightweight, efficient codebase that can run on modest hardware
+<div class="no-zoom" align="center">
+<br/>
+<a href="https://opencollective.com/continuwuity" target="_blank">
+<img src="https://opencollective.com/webpack/donate/button@2x.png?color=blue" width="250"/>
+</a>
+</div>
 
-## Can I try it out?
+You can also donate individually to each of the maintainers
 
-Check out the [documentation](https://continuwuity.org) for installation instructions.
+- Nex: https://timedout.uk/donate.html
 
-If you want to try it out as a user, we have some partnered homeservers you can use:
-* You can head over to [https://federated.nexus](https://federated.nexus/) in your browser.
-  * Hit the `Apply to Join` button. Once your request has been accepted, you will receive an email with your username and password.
-  * Head over to [https://app.federated.nexus](https://app.federated.nexus/) and you can sign in there, or use any other matrix chat client you wish elsewhere.
-  * Your username for matrix will be in the form of `@username:federated.nexus`, however you can simply use the `username` part to log in. Your password is your password.
+- Jade: https://jade.ellis.link/sponsors
 
-* There's also [https://continuwuity.rocks/](https://continuwuity.rocks/). You can register a new account using Cinny via [this convenient link](https://app.cinny.in/register/continuwuity.rocks), or you can use Element or another matrix client *that supports registration*.
-
-## What are we working on?
-
-We're working our way through all of the issues in the [Forgejo project](https://forgejo.ellis.link/continuwuation/continuwuity/issues).
-
-- [Packaging & availability in more places](https://forgejo.ellis.link/continuwuation/continuwuity/issues/747)
-- [Appservices bugs & features](https://forgejo.ellis.link/continuwuation/continuwuity/issues?q=&type=all&state=open&labels=178&milestone=0&assignee=0&poster=0)
-- [Improving compatibility and spec compliance](https://forgejo.ellis.link/continuwuation/continuwuity/issues?labels=119)
-- Automated testing
-- [Admin API](https://forgejo.ellis.link/continuwuation/continuwuity/issues/748)
-- [Policy-list controlled moderation](https://forgejo.ellis.link/continuwuation/continuwuity/issues/750)
-
-## Can I migrate my data from x?
-
-- **Conduwuit**: Yes
-- **Conduit**: No, database is now incompatible
-- **Grapevine**: No, database is now incompatible
-- **Dendrite**: No
-- **Synapse**: No
-
-We haven't written up a guide on migrating from incompatible homeservers yet. Reach out to us if you need to do this!
-
-## How can I deploy my own?
-
-- [Deployment options](deploying)
-
-If you want to connect an appservice to continuwuity, take a look at the
-[appservices documentation](appservices).
-
-## How can I contribute?
-
-See the [contributor's guide](development/contributing)
+- Ginger: https://github.com/sponsors/gingershaped
 
 ## Contact
 
 Join our [Matrix room](https://matrix.to/#/#continuwuity:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org) and [space](https://matrix.to/#/#space:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org) to chat with us about the project!
 
-[continuwuity]: https://forgejo.ellis.link/continuwuation/continuwuity
+<div class="no-zoom" align="center">
+
+[![Chat on Matrix][matrix-chat-badge]][matrix-chatroom]
+[![Join the space][matrix-space-badge]][matrix-space]
+
+</div>
+
+[matrix-chat-badge]: https://img.shields.io/matrix/continuwuity%3Acontinuwuity.org?server_fqdn=matrix.continuwuity.org&fetchMode=summary&logo=matrix
+[matrix-chatroom]: https://matrix.to/#/#continuwuity:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org
+[matrix-space-badge]: https://img.shields.io/matrix/space%3Acontinuwuity.org?server_fqdn=matrix.continuwuity.org&fetchMode=summary&logo=matrix&label=space
+[matrix-space]: https://matrix.to/#/#space:continuwuity.org?via=continuwuity.org&via=ellis.link&via=explodie.org&via=matrix.org
+
+
+Our source code and mirrors can be accessed through these buttons:
+
+<div class="no-zoom" align="center">
+
+[![forgejo.ellis.link][forge-badge]][forge-link]
+[![Releases][forge-releases-badge]][forge-releases-link]
+[![Stars][forge-stars-badge]][forge-stars-link]
+[![Issues][forge-issues-badge]][forge-issues-link]
+[![Pull Requests][forge-pulls-badge]][forge-pulls-link]
+
+[![GitHub][github-badge]][github-link] ![Stars][github-stars-badge] -
+[![Codeberg][codeberg-badge]][codeberg-link] [![Stars][codeberg-stars-badge]][codeberg-stars-link] -
+[![GitLab][gitlab-badge]][gitlab-link] [![Stars][gitlab-stars-badge]][gitlab-stars-link]
+
+</div>
+
+Our documentation is proudly hosted on Grebedoc.
+<div className="no-zoom" align="center">
+<a href="https://grebedoc.dev">
+    <img src="https://grebedoc.dev/88x31-homu.gif" alt="served by Grebedoc" style={{imageRendering:"pixelated"}}/>
+</a>
+</div>
+
+[forge-badge]: https://img.shields.io/badge/Ellis%20Git-main+packages-green?style=flat&logo=forgejo&labelColor=fff
+[forge-link]: https://forgejo.ellis.link/continuwuation/continuwuity
+[forge-releases-badge]: https://forgejo.ellis.link/continuwuation/continuwuity/badges/release.svg?style=flat&label=Latest%20release&labelColor=fff&color=green
+[forge-releases-link]: https://forgejo.ellis.link/continuwuation/continuwuity
+[forge-stars-badge]: https://forgejo.ellis.link/continuwuation/continuwuity/badges/stars.svg?style=flat&labelColor=fff&color=8a5cd0
+[forge-stars-link]: https://forgejo.ellis.link/continuwuation/continuwuity/stars
+[forge-issues-badge]: https://forgejo.ellis.link/continuwuation/continuwuity/badges/issues/open.svg?style=flat&labelColor=fff&color=8a5cd0
+[forge-issues-link]: https://forgejo.ellis.link/continuwuation/continuwuity/issues?state=open
+[forge-pulls-badge]: https://forgejo.ellis.link/continuwuation/continuwuity/badges/pulls/open.svg?style=flat&labelColor=fff&color=8a5cd0
+[forge-pulls-link]: https://forgejo.ellis.link/continuwuation/continuwuity/pulls?state=open
+
+[github-badge]: https://img.shields.io/badge/GitHub-mirror-blue?style=flat&logo=github&labelColor=fff&logoColor=24292f
+[github-link]: https://github.com/continuwuity/continuwuity
+[github-stars-badge]: https://img.shields.io/github/stars/continuwuity/continuwuity?style=flat&logo=github
+[gitlab-badge]:https://img.shields.io/badge/GitLab-mirror-blue?style=flat&logo=gitlab&labelColor=fff
+[gitlab-link]: https://gitlab.com/continuwuity/continuwuity
+[gitlab-stars-badge]: https://img.shields.io/gitlab/stars/continuwuity/continuwuity?style=flat
+[gitlab-stars-link]: https://gitlab.com/continuwuity/continuwuity/-/starrers
+[codeberg-badge]:https://img.shields.io/badge/Codeberg-mirror-2185D0?style=flat&logo=codeberg&labelColor=fff
+[codeberg-link]: https://codeberg.org/continuwuity/continuwuity
+[codeberg-stars-badge]: https://codeberg.org/continuwuity/continuwuity/badges/stars.svg?style=flat
+[codeberg-stars-link]: https://codeberg.org/continuwuity/continuwuity/stars

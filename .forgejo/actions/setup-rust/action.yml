@@ -39,7 +39,7 @@ runs:
   steps:
     - name: Detect runner OS
       id: runner-os
-      uses: https://git.tomfos.tr/actions/detect-versions@v1
+      uses: https://forgejo.ellis.link/continuwuation/detect-versions@d39555789fed25b8eb8e086d9f199c514dfa311e # v1
 
     - name: Configure Cargo environment
       shell: bash
@@ -65,7 +65,7 @@ runs:
 
     - name: Cache toolchain binaries
       id: toolchain-cache
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           .cargo/bin
@@ -76,7 +76,7 @@ runs:
 
     - name: Cache Cargo registry and git
       id: registry-cache
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           .cargo/registry/index
@@ -147,7 +147,7 @@ runs:
       run: echo "::group::📦 Restoring build cache"
 
     - name: Setup sccache
-      uses: https://git.tomfos.tr/tom/sccache-action@v1
+      uses: https://forgejo.ellis.link/continuwuation/sccache-action@b5ae5b4541ed5fb0f616e3cb616bf213fefa1c40 # v1
 
     - name: End build cache restore group
       shell: bash
@@ -189,6 +189,13 @@ runs:
           cargo-binstall -y --no-symlinks timelord-cli
           echo "::endgroup::"
         fi
+        if command -v cargo-shear &> /dev/null; then
+          echo "✅ cargo-shear already available"
+        else
+          echo "::group::📦 Installing cargo-shear"
+          cargo binstall -y --no-symlinks cargo-shear
+          echo "::endgroup::"
+        fi
 
     - name: Configure sccache environment
       shell: bash
@@ -214,3 +221,4 @@ runs:
         echo "  Cargo: $(cargo --version)"
         echo "  prek: $(prek --version 2>/dev/null || echo 'installed')"
         echo "  timelord: $(timelord --version 2>/dev/null || echo 'installed')"
+        echo "  cargo-shear: $(cargo-shear --version 2>/dev/null || echo 'installed')"

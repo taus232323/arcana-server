@@ -1,11 +1,11 @@
 use axum::{
-	Router,
+	Extension, Router,
 	extract::{Path, State},
 	response::IntoResponse,
 	routing::get,
 };
 
-use crate::{WebError, template};
+use crate::{WebError, pages::TemplateContext, template};
 
 pub(crate) fn build() -> Router<crate::State> {
 	Router::new().route("/invite/{token}", get(invite))
@@ -13,6 +13,7 @@ pub(crate) fn build() -> Router<crate::State> {
 
 async fn invite(
 	State(services): State<crate::State>,
+	Extension(context): Extension<TemplateContext>,
 	Path(token): Path<String>,
 ) -> Result<impl IntoResponse, WebError> {
 	let Some(token) = services.invites.check_token(&token).await else {
@@ -35,7 +36,7 @@ async fn invite(
 	}
 
 	Ok(Invite::new(
-		&services,
+		context,
 		token_string,
 		inviter,
 		has_inviter,

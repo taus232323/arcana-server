@@ -1,12 +1,17 @@
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
-use conduwuit::{Result, config::Antispam, debug};
-use ruma::{OwnedRoomId, OwnedUserId, draupnir_antispam, meowlnir_antispam};
+use conduwuit::{Result, Server, config::Antispam, debug, metrics::KeyValue};
+use ruma::{
+	OwnedRoomId, OwnedUserId,
+	api::{auth_scheme::AppserviceToken, path_builder::VersionHistory},
+};
+use ruminuwuity::{draupnir_antispam, meowlnir_antispam};
 
-use crate::{client, config, sending, service::Dep};
+use crate::{client, config, rooms::membership::JoinConditionResult, sending, service::Dep};
 
 struct Services {
+	server: Arc<Server>,
 	config: Dep<config::Service>,
 	client: Dep<client::Service>,
 }
@@ -20,6 +25,7 @@ impl crate::Service for Service {
 	fn build(args: crate::Args<'_>) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
 			services: Services {
+				server: args.server.clone(),
 				client: args.depend::<client::Service>("client"),
 				config: args.depend::<config::Service>("config"),
 			},
@@ -37,7 +43,11 @@ impl Service {
 		request: T,
 	) -> Result<T::IncomingResponse>
 	where
-		T: ruma::api::OutgoingRequest + Debug + Send,
+		T: ruma::api::OutgoingRequest<
+				Authentication = AppserviceToken,
+				PathBuilder = VersionHistory,
+			> + Debug
+			+ Send,
 	{
 		sending::antispam::send_antispam_request(
 			&self.services.client.appservice,
@@ -93,6 +103,7 @@ impl Service {
 			} else {
 				Ok(())
 			};
+			self.record("user_may_invite", if result.is_ok() { "allowed" } else { "denied" });
 			return result;
 		}
 		Ok(())
@@ -138,6 +149,7 @@ impl Service {
 			} else {
 				Ok(())
 			};
+			self.record("user_may_join_room", if result.is_ok() { "allowed" } else { "denied" });
 			return result;
 		}
 		Ok(())
@@ -149,25 +161,44 @@ impl Service {
 		&self,
 		room_id: OwnedRoomId,
 		user_id: OwnedUserId,
-	) -> Result<()> {
+	) -> JoinConditionResult {
 		if let Some(Antispam { meowlnir: Some(meowlnir), .. }) = &self.services.config.antispam {
 			debug!(?room_id, ?user_id, "Asking meowlnir for accept_make_join");
-			self.send_antispam_request(
-				meowlnir.base_url.as_str(),
-				&meowlnir.secret,
-				meowlnir_antispam::accept_make_join::v1::Request::new(
-					meowlnir.management_room.clone(),
-					user_id,
-					room_id,
-				),
-			)
-			.await
-			.inspect(|_| debug!("meowlnir allowed the make_join"))
-			.inspect_err(|e| debug!("meowlnir denied the make_join: {e:?}"))
-			.map(|_| ())
+			match self
+				.send_antispam_request(
+					meowlnir.base_url.as_str(),
+					&meowlnir.secret,
+					meowlnir_antispam::accept_make_join::v1::Request::new(
+						meowlnir.management_room.clone(),
+						user_id,
+						room_id,
+					),
+				)
+				.await
+			{
+				| Ok(_) => {
+					debug!("meowlnir allowed the make_join");
+					self.record("accept_make_join", "allowed");
+					JoinConditionResult::Satisfied
+				},
+				| Err(err) => {
+					debug!("meowlnir denied the make_join: {err:?}");
+					self.record("accept_make_join", "denied");
+					JoinConditionResult::Unsatisfied
+				},
+			}
 		} else {
-			Ok(())
+			JoinConditionResult::UnableToAuthorizeJoin
 		}
+	}
+
+	fn record(&self, check: &'static str, outcome: &'static str) {
+		self.services
+			.server
+			.metrics
+			.instruments
+			.antispam_checks
+			.add(1, &[KeyValue::new("check", check), KeyValue::new("outcome", outcome)]);
 	}
 
 	/// Returns whether all joins should be checked with Meowlnir.

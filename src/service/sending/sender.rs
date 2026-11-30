@@ -1,6 +1,7 @@
 use std::{
 	collections::{BTreeMap, HashMap, HashSet},
 	fmt::Debug,
+	panic::AssertUnwindSafe,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -9,13 +10,14 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use conduwuit::info;
+use conduwuit::{debug_info, debug_warn, info, trace};
 use conduwuit_core::{
 	Error, Event, Result, at, debug, err, error,
+	matrix::pdu::sticky,
+	metrics::KeyValue,
 	result::LogErr,
-	trace,
 	utils::{
-		ReadyExt, calculate_hash, continue_exponential_backoff_secs,
+		ReadyExt, calculate_hash,
 		future::TryExtExt,
 		stream::{BroadbandExt, IterStream, WidebandExt},
 	},
@@ -27,9 +29,10 @@ use futures::{
 	join, pin_mut,
 	stream::FuturesUnordered,
 };
+use http::StatusCode;
 use ruma::{
 	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedServerName, OwnedUserId,
-	RoomId, RoomVersionId, ServerName, UInt,
+	RoomId, ServerName, UInt,
 	api::{
 		appservice::event::push_events::v1::EphemeralData,
 		federation::transactions::{
@@ -53,14 +56,20 @@ use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
 
 use super::{Destination, EduBuf, EduVec, Msg, SendingEvent, Service, data::QueueItem};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug)]
 enum TransactionStatus {
 	Running,
-	Failed(u32, Instant), // number of times failed, time of last failure
-	Retrying(u32),        // number of times failed
+	/// Number of times failed, time of last failure, and whether local backoff
+	/// applies even for federation destinations (e.g. after a local panic when
+	/// the remote was not marked unhealthy).
+	Failed(u32, Instant, bool),
+	Retrying(u32), // number of times failed
 }
 
-type SendingError = (Destination, Error);
+type SendingError = (Destination, Box<Error>);
 type SendingResult = Result<Destination, SendingError>;
 type SendingFuture<'a> = BoxFuture<'a, SendingResult>;
 type SendingFutures<'a> = FuturesUnordered<SendingFuture<'a>>;
@@ -76,13 +85,21 @@ pub const EDU_LIMIT: usize = 100;
 
 impl Service {
 	#[tracing::instrument(skip(self), level = "debug")]
-	pub(super) async fn sender(self: Arc<Self>, id: usize) -> Result {
+	pub(super) async fn sender(self: Arc<Self>, id: usize, restarted: bool) -> Result {
 		let mut statuses: CurTransactionStatus = CurTransactionStatus::new();
 		let mut futures: SendingFutures<'_> = FuturesUnordered::new();
 
-		self.startup_netburst(id, &mut futures, &mut statuses)
+		// The previous worker of this shard may have dropped requests it had
+		// taken from the channel.
+		if restarted {
+			self.dispatch_queued(Some(id)).await;
+		}
+
+		info!(shard = id, "Running startup netburst");
+		self.startup_netburst(id, restarted, &mut futures, &mut statuses)
 			.boxed()
 			.await;
+		info!(shard = id, "Finished startup netburst");
 
 		self.work_loop(id, &mut futures, &mut statuses).await;
 
@@ -127,6 +144,8 @@ impl Service {
 		}
 	}
 
+	/// Handles a response, calling the appropriate sub-handler depending on if
+	/// the request was successful or not.
 	#[tracing::instrument(name = "response", level = "debug", skip_all)]
 	async fn handle_response<'a>(
 		&'a self,
@@ -136,24 +155,56 @@ impl Service {
 	) {
 		match response {
 			| Ok(dest) => self.handle_response_ok(&dest, futures, statuses).await,
-			| Err((dest, e)) => Self::handle_response_err(dest, statuses, &e),
+			// A bug on our side, not the remote's fault: retry with local
+			// backoff without marking the remote unhealthy.
+			| Err((dest, e)) if e.is_panic() =>
+				Self::handle_response_err(dest, statuses, &e, true),
+			| Err((dest, e)) => {
+				let mut local_backoff = false;
+				if let Destination::Federation(dest) = &dest {
+					if self.services.federation.should_mark_stale(&e)
+						|| e.status_code() == StatusCode::NOT_FOUND
+					{
+						debug!("{dest} is now unhealthy & stale due to a connect error: {e:?}");
+						self.services.federation.mark_destination_stale(dest);
+						self.services.federation.hit_unhealthy(dest.clone(), None);
+					} else if e.status_code() != StatusCode::OK {
+						debug!("{dest} is now unhealthy due to error response: {e:?}");
+						self.services.federation.hit_unhealthy(dest.clone(), None);
+					} else {
+						local_backoff = true;
+					}
+				}
+				Self::handle_response_err(dest, statuses, &e, local_backoff);
+			},
 		}
 	}
 
-	fn handle_response_err(dest: Destination, statuses: &mut CurTransactionStatus, e: &Error) {
-		debug!(dest = ?dest, "{e:?}");
+	/// Handles a response error, incrementing the backoff factor.
+	fn handle_response_err(
+		dest: Destination,
+		statuses: &mut CurTransactionStatus,
+		er: &Error,
+		local_backoff: bool,
+	) {
+		debug!(dest = ?dest, "{er:?}");
+		let dest2 = dest.clone();
 		statuses.entry(dest).and_modify(|e| {
 			*e = match e {
-				| TransactionStatus::Running => TransactionStatus::Failed(1, Instant::now()),
+				| TransactionStatus::Running =>
+					TransactionStatus::Failed(1, Instant::now(), local_backoff),
 				| &mut TransactionStatus::Retrying(ref n) =>
-					TransactionStatus::Failed(n.saturating_add(1), Instant::now()),
+					TransactionStatus::Failed(n.saturating_add(1), Instant::now(), local_backoff),
 				| TransactionStatus::Failed(..) => {
-					panic!("Request that was not even running failed?!")
+					panic!(
+						"Request to {dest2:?} that was not even running ({e:?}) failed: {er:?}"
+					)
 				},
 			}
 		});
 	}
 
+	/// Handles a successful response, queueing up more sends if necessary.
 	#[allow(clippy::needless_pass_by_ref_mut)]
 	async fn handle_response_ok<'a>(
 		&'a self,
@@ -163,6 +214,9 @@ impl Service {
 	) {
 		let _cork = self.db.db.cork();
 		self.db.delete_all_active_requests_for(dest).await;
+		if let Destination::Federation(server_name) = dest {
+			self.services.federation.mark_healthy(server_name);
+		}
 
 		// Find events that have been added since starting the last request
 		let new_events = self
@@ -183,8 +237,11 @@ impl Service {
 		}
 	}
 
-	#[allow(clippy::needless_pass_by_ref_mut)]
+	/// Handles sending a new request by queuing up any new events. If there are
+	/// no new events to send the destination, it is removed from the status map
+	/// instead.
 	#[tracing::instrument(name = "request", level = "debug", skip_all)]
+	#[allow(clippy::needless_pass_by_ref_mut)]
 	async fn handle_request<'a>(
 		&'a self,
 		msg: Msg,
@@ -192,15 +249,27 @@ impl Service {
 		statuses: &mut CurTransactionStatus,
 	) {
 		let iv = vec![(msg.queue_id, msg.event)];
-		if let Ok(Some(events)) = self.select_events(&msg.dest, iv, statuses).await {
-			if !events.is_empty() {
-				futures.push(self.send_events(msg.dest, events));
-			} else {
-				statuses.remove(&msg.dest);
-			}
+		match self.select_events(&msg.dest, iv, statuses).await {
+			| Ok(Some(events)) => {
+				if events.is_empty() {
+					// Nothing more to send to this remote
+					statuses.remove(&msg.dest);
+				} else {
+					futures.push(self.send_events(msg.dest, events));
+				}
+			},
+			| Ok(None) => {
+				trace!(
+					?msg.dest,
+					"Ignoring request to send to destination (nothing to send/already busy)"
+				);
+			},
+			| Err(e) => error!(error=?e, ?msg.dest, "Failed to select events"),
 		}
 	}
 
+	/// Cleans up dangling futures by waiting for them to complete, aborting
+	/// early if the shutdown timeout is reached.
 	#[tracing::instrument(
 		name = "finish",
 		level = "info",
@@ -218,7 +287,7 @@ impl Service {
 		let now = Instant::now();
 		let deadline = now.checked_add(timeout).unwrap_or(now);
 		loop {
-			trace!("Waiting for {} requests to complete...", futures.len());
+			info!("Waiting for {} requests to complete...", futures.len());
 			select! {
 				() = sleep_until(deadline) => return,
 				response = futures.next() => match response {
@@ -230,6 +299,9 @@ impl Service {
 		}
 	}
 
+	/// Performs startup netburst, which sends any previously queued up but not
+	/// yet sent requests immediately. A restarted worker always resends its
+	/// shard's requests in flight.
 	#[tracing::instrument(
 		name = "netburst",
 		level = "debug",
@@ -240,9 +312,11 @@ impl Service {
 	async fn startup_netburst<'a>(
 		&'a self,
 		id: usize,
+		restarted: bool,
 		futures: &mut SendingFutures<'a>,
 		statuses: &mut CurTransactionStatus,
 	) {
+		let delivering = restarted || self.server.config.startup_netburst;
 		let keep =
 			usize::try_from(self.server.config.startup_netburst_keep).unwrap_or(usize::MAX);
 		let mut txns = HashMap::<Destination, Vec<SendingEvent>>::new();
@@ -254,24 +328,60 @@ impl Service {
 			}
 
 			let entry = txns.entry(dest.clone()).or_default();
-			if self.server.config.startup_netburst_keep >= 0 && entry.len() >= keep {
-				warn!("Dropping unsent event {dest:?} {:?}", String::from_utf8_lossy(&key));
+			let over_budget =
+				self.server.config.startup_netburst_keep >= 0 && entry.len() >= keep;
+
+			if over_budget && !self.survives_netburst_trim(&event, delivering).await {
+				warn!(
+					startup_netburst_keep = self.server.config.startup_netburst_keep,
+					queue_size = entry.len(),
+					"Dropping unsent event to {dest:?}: {:?}",
+					String::from_utf8_lossy(&key)
+				);
 				self.db.delete_active_request(&key);
 			} else {
 				entry.push(event);
 			}
 		}
 
+		if !delivering {
+			return;
+		}
+
 		for (dest, events) in txns {
-			if self.server.config.startup_netburst && !events.is_empty() {
+			if !events.is_empty() {
 				statuses.insert(dest.clone(), TransactionStatus::Running);
-				futures.push(self.send_events(dest.clone(), events));
+				futures.push(self.send_events(dest, events));
 			}
 		}
 	}
 
+	/// Whether this event skips the netburst budget, which MSC4354 asks of
+	/// still-sticky events. Only a delivering netburst drains this queue, so
+	/// when nothing will deliver it there is nothing to keep the event for.
+	async fn survives_netburst_trim(&self, event: &SendingEvent, delivering: bool) -> bool {
+		if !delivering {
+			return false;
+		}
+
+		let SendingEvent::Pdu(pdu_id) = event else {
+			return false;
+		};
+
+		let Ok(pdu) = self.services.timeline.get_pdu_from_id(pdu_id).await else {
+			return false;
+		};
+
+		let now = MilliSecondsSinceUnixEpoch::now().get().into();
+
+		pdu.sticky
+			.as_deref()
+			.is_some_and(|sticky| sticky::is_sticky(pdu.origin_server_ts, sticky, now))
+	}
+
+	/// Selects any new events to send to the given destination.
 	#[tracing::instrument(
-		name = "select",,
+		name = "select",
 		level = "debug",
 		skip_all,
 		fields(
@@ -285,7 +395,7 @@ impl Service {
 		new_events: Vec<QueueItem>, // Events we want to send: event and full key
 		statuses: &mut CurTransactionStatus,
 	) -> Result<Option<Vec<SendingEvent>>> {
-		let (allow, retry) = self.select_events_current(dest, statuses)?;
+		let (allow, retry) = self.should_attempt_send(dest, statuses)?;
 
 		// Nothing can be done for this remote, bail out.
 		if !allow {
@@ -328,29 +438,67 @@ impl Service {
 		Ok(Some(events))
 	}
 
-	fn select_events_current(
+	/// Determines if the destination should be retried, honouring exponential
+	/// backoff.
+	fn should_attempt_send(
 		&self,
 		dest: &Destination,
 		statuses: &mut CurTransactionStatus,
 	) -> Result<(bool, bool)> {
 		let (mut allow, mut retry) = (true, false);
-		statuses
-			.entry(dest.clone()) // TODO: can we avoid cloning?
-			.and_modify(|e| match e {
-				TransactionStatus::Failed(tries, time) => {
-					// Fail if a request has failed recently (exponential backoff)
-					let min = self.server.config.sender_timeout;
-					let max = self.server.config.sender_retry_backoff_limit;
-					if continue_exponential_backoff_secs(min, max, time.elapsed(), *tries)
-						&& !matches!(dest, Destination::Appservice(_))
+		if let Destination::Federation(server_name) = dest {
+			if let Some(retry_after) = self.services.federation.retry_after(server_name) {
+				if !retry_after.is_zero() {
+					trace!("{dest:?} is in backoff, refusing send");
+					return Ok((false, false));
+				}
+			}
+			let entry = statuses.entry(dest.clone()).and_modify(|e| match e {
+				| TransactionStatus::Running | TransactionStatus::Retrying(_) => {
+					allow = false; // already running
+					trace!("Transaction is already running for {dest:?}");
+				},
+				| TransactionStatus::Failed(tries, time, local_backoff) => {
+					if *local_backoff
+						&& time.elapsed() < self.server.config.sender_retry_backoff(*tries)
 					{
+						allow = false;
+						trace!("{dest:?} is in local backoff, refusing send");
+					} else {
+						*e = TransactionStatus::Retrying(*tries);
+						trace!("Previous transaction failed for {dest:?} ({e:?}), will retry");
+						retry = true;
+					}
+				},
+			});
+
+			// Only claim the destination if we are actually going to send. A
+			// status inserted here without a transaction being queued is
+			// never cleared.
+			if allow {
+				trace!("Inserting running status for {dest:?}");
+				entry.or_insert(TransactionStatus::Running);
+			}
+
+			return Ok((allow, retry));
+		}
+
+		// Legacy backoff tracking for non-server remotes
+		statuses
+			.entry(dest.clone())
+			.and_modify(|e| match e {
+				| TransactionStatus::Failed(tries, time, _) => {
+					let retry_after = self.server.config.sender_retry_backoff(*tries);
+					if time.elapsed() < retry_after {
+						debug_warn!("Not retrying destination for another {retry_after:?}");
 						allow = false;
 					} else {
 						retry = true;
+						debug_info!("Will retry destination ({} tries)", *tries);
 						*e = TransactionStatus::Retrying(*tries);
 					}
 				},
-				TransactionStatus::Running | TransactionStatus::Retrying(_) => {
+				| TransactionStatus::Running | TransactionStatus::Retrying(_) => {
 					allow = false; // already running
 				},
 			})
@@ -359,11 +507,8 @@ impl Service {
 		Ok((allow, retry))
 	}
 
-	#[tracing::instrument(
-		name = "edus",,
-		level = "debug",
-		skip_all,
-	)]
+	/// Selects a number of EDUs to send to the target.
+	#[tracing::instrument(name = "edus", level = "debug", skip_all)]
 	async fn select_edus(&self, server_name: &ServerName) -> Result<(EduVec, u64)> {
 		// selection window
 		let since = self.db.get_latest_educount(server_name).await;
@@ -397,6 +542,8 @@ impl Service {
 		events.extend(presence.into_iter().flatten());
 		events.extend(receipts.into_iter().flatten());
 
+		// TODO(nex): some EDUs like typing need flattening
+
 		Ok((events, max_edu_count.load(Ordering::Acquire)))
 	}
 
@@ -422,7 +569,7 @@ impl Service {
 			let keys_changed = self
 				.services
 				.users
-				.room_keys_changed(room_id, Some(since.0), None)
+				.room_keys_changed(&room_id, Some(since.0), None)
 				.ready_filter(|(user_id, _)| self.services.globals.user_is_local(user_id));
 
 			pin_mut!(keys_changed);
@@ -432,21 +579,17 @@ impl Service {
 				}
 
 				max_edu_count.fetch_max(count, Ordering::Relaxed);
-				if !device_list_changes.insert(user_id.into()) {
+				if !device_list_changes.insert(user_id.clone()) {
 					continue;
 				}
 
-				// Empty prev id forces synapse to resync; because synapse resyncs,
-				// we can just insert placeholder data
-				let edu = Edu::DeviceListUpdate(DeviceListUpdateContent {
-					user_id: user_id.into(),
-					device_id: device_id!("placeholder").to_owned(),
-					device_display_name: Some("Placeholder".to_owned()),
-					stream_id: uint!(1),
-					prev_id: Vec::new(),
-					deleted: None,
-					keys: None,
-				});
+				// Empty prev id forces synapse to resync; because synapse
+				// resyncs, we can just insert placeholder data
+				let edu = Edu::DeviceListUpdate(DeviceListUpdateContent::new(
+					user_id,
+					device_id!("placeholder").to_owned(),
+					uint!(1),
+				));
 
 				let mut buf = EduBuf::new();
 				serde_json::to_writer(&mut buf, &edu)
@@ -474,22 +617,21 @@ impl Service {
 		since: (u64, u64),
 		max_edu_count: &AtomicU64,
 	) -> Option<EduBuf> {
-		let mut num = 0;
+		let num = AtomicUsize::new(0);
 		let receipts: BTreeMap<OwnedRoomId, ReceiptMap> = self
 			.services
 			.state_cache
 			.server_rooms(server_name)
-			.map(ToOwned::to_owned)
-			.broad_filter_map(|room_id| async move {
+			.broad_filter_map(|room_id| async {
+				if num.load(Ordering::Relaxed) >= SELECT_RECEIPT_LIMIT {
+					return None;
+				}
+
 				let receipt_map = self
-					.select_edus_receipts_room(&room_id, since, max_edu_count, &mut num)
+					.select_edus_receipts_room(&room_id, since, max_edu_count, &num)
 					.await;
 
-				receipt_map
-					.read
-					.is_empty()
-					.eq(&false)
-					.then_some((room_id, receipt_map))
+				(!receipt_map.read.is_empty()).then_some((room_id, receipt_map))
 			})
 			.collect()
 			.await;
@@ -498,7 +640,7 @@ impl Service {
 			return None;
 		}
 
-		let receipt_content = Edu::Receipt(ReceiptContent { receipts });
+		let receipt_content = Edu::Receipt(ReceiptContent::new(receipts));
 
 		let mut buf = EduBuf::new();
 		serde_json::to_writer(&mut buf, &receipt_content)
@@ -508,13 +650,17 @@ impl Service {
 	}
 
 	/// Look for read receipts in this room
-	#[tracing::instrument(name = "receipts", level = "trace", skip(self, since, max_edu_count))]
+	#[tracing::instrument(
+		name = "receipts",
+		level = "trace",
+		skip(self, since, max_edu_count, num)
+	)]
 	async fn select_edus_receipts_room(
 		&self,
 		room_id: &RoomId,
 		since: (u64, u64),
 		max_edu_count: &AtomicU64,
-		num: &mut usize,
+		num: &AtomicUsize,
 	) -> ReceiptMap {
 		let receipts = self
 			.services
@@ -543,33 +689,29 @@ impl Service {
 				continue;
 			};
 
-			let (event_id, mut receipt) = r
-				.content
-				.0
-				.into_iter()
-				.next()
-				.expect("we only use one event per read receipt");
-
-			let receipt = receipt
-				.remove(&ReceiptType::Read)
-				.expect("our read receipts always set this")
-				.remove(&user_id)
-				.expect("our read receipts always have the user here");
-
-			let receipt_data = ReceiptData {
-				data: receipt,
-				event_ids: vec![event_id.clone()],
+			let Some((event_id, mut receipt)) = r.content.0.into_iter().next() else {
+				error!(%user_id, %count, "Empty content in read_receipts");
+				continue;
 			};
 
+			let Some(receipt) = receipt
+				.remove(&ReceiptType::Read)
+				.and_then(|mut u| u.remove(&user_id))
+			else {
+				error!(%user_id, %count, "Missing user receipt for ReceiptType::Read in read_receipts");
+				continue;
+			};
+
+			let receipt_data = ReceiptData::new(receipt, vec![event_id]);
+
 			if read.insert(user_id, receipt_data).is_none() {
-				*num = num.saturating_add(1);
-				if *num >= SELECT_RECEIPT_LIMIT {
+				if num.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= SELECT_RECEIPT_LIMIT {
 					break;
 				}
 			}
 		}
 
-		ReceiptMap { read }
+		ReceiptMap::new(read)
 	}
 
 	/// Look for presence
@@ -617,16 +759,16 @@ impl Service {
 				continue;
 			};
 
-			let update = PresenceUpdate {
-				user_id: user_id.into(),
-				presence: presence_event.content.presence,
-				currently_active: presence_event.content.currently_active.unwrap_or(false),
-				status_msg: presence_event.content.status_msg,
-				last_active_ago: presence_event
+			let mut update = PresenceUpdate::new(
+				user_id.to_owned(),
+				presence_event.content.presence,
+				presence_event
 					.content
 					.last_active_ago
 					.unwrap_or_else(|| uint!(0)),
-			};
+			);
+			update.currently_active = presence_event.content.currently_active.unwrap_or_default();
+			update.status_msg = presence_event.content.status_msg;
 
 			presence_updates.insert(user_id.into(), update);
 			if presence_updates.len() >= SELECT_PRESENCE_LIMIT {
@@ -638,9 +780,8 @@ impl Service {
 			return None;
 		}
 
-		let presence_content = Edu::Presence(PresenceContent {
-			push: presence_updates.into_values().collect(),
-		});
+		let presence_content =
+			Edu::Presence(PresenceContent::new(presence_updates.into_values().collect()));
 
 		let mut buf = EduBuf::new();
 		serde_json::to_writer(&mut buf, &presence_content)
@@ -649,15 +790,71 @@ impl Service {
 		Some(buf)
 	}
 
+	/// Actually sends fetched events to the destination.
+	/// If the events vec is empty, a stub response is returned, and a debug
+	/// warning is logged.
 	fn send_events(&self, dest: Destination, events: Vec<SendingEvent>) -> SendingFuture<'_> {
-		debug_assert!(!events.is_empty(), "sending empty transaction");
-		match dest {
+		if events.is_empty() {
+			debug_warn!(?dest, "Attempted to send empty transaction!");
+			return std::future::ready(Ok(dest)).boxed();
+		}
+
+		let destination = KeyValue::new("destination", dest.kind());
+		let (pdus, edus) =
+			events
+				.iter()
+				.fold((0_u64, 0_u64), |(pdus, edus), event| match event {
+					| SendingEvent::Pdu(_) => (pdus.saturating_add(1), edus),
+					| SendingEvent::Edu(_) => (pdus, edus.saturating_add(1)),
+					| SendingEvent::Flush => (pdus, edus),
+				});
+
+		let start = Instant::now();
+		let panic_dest = dest.clone();
+		let send = match dest {
 			| Destination::Federation(server) =>
 				self.send_events_dest_federation(server, events).boxed(),
 			| Destination::Appservice(id) => self.send_events_dest_appservice(id, events).boxed(),
 			| Destination::Push(user_id, pushkey) =>
 				self.send_events_dest_push(user_id, pushkey, events).boxed(),
-		}
+		};
+
+		AssertUnwindSafe(send)
+			.catch_unwind()
+			.map(move |result| {
+				result.unwrap_or_else(|panic| {
+					let error = Error::from_panic(panic);
+					error!(dest = ?panic_dest, ?error, "Panicked while sending transaction");
+					self.server
+						.metrics
+						.instruments
+						.sender_panics
+						.add(1, &[KeyValue::new("scope", "transaction")]);
+
+					Err((panic_dest, Box::new(error)))
+				})
+			})
+			.inspect(move |result| {
+				let instruments = &self.server.metrics.instruments;
+				let outcome =
+					KeyValue::new("outcome", if result.is_ok() { "success" } else { "failure" });
+				instruments
+					.sender_transaction_duration
+					.record(start.elapsed().as_secs_f64(), &[
+						destination.clone(),
+						outcome.clone(),
+					]);
+				for (kind, count) in [("pdu", pdus), ("edu", edus)] {
+					if count > 0 {
+						instruments.sender_events.add(count, &[
+							destination.clone(),
+							KeyValue::new("kind", kind),
+							outcome.clone(),
+						]);
+					}
+				}
+			})
+			.boxed()
 	}
 
 	#[tracing::instrument(
@@ -673,10 +870,10 @@ impl Service {
 		id: String,
 		events: Vec<SendingEvent>,
 	) -> SendingResult {
-		let Some(appservice) = self.services.appservice.get_registration(&id).await else {
+		let Some(appservice) = self.services.appservice.get_registration(&id) else {
 			return Err((
 				Destination::Appservice(id.clone()),
-				err!(Database(warn!(?id, "Missing appservice registration"))),
+				Box::new(err!(Database(warn!(?id, "Missing appservice registration")))),
 			));
 		};
 
@@ -686,7 +883,7 @@ impl Service {
 				.filter(|event| matches!(event, SendingEvent::Pdu(_)))
 				.count(),
 		);
-		let mut edu_jsons: Vec<EphemeralData> = Vec::with_capacity(
+		let mut edu_jsons: Vec<Raw<EphemeralData>> = Vec::with_capacity(
 			events
 				.iter()
 				.filter(|event| matches!(event, SendingEvent::Edu(_)))
@@ -701,12 +898,16 @@ impl Service {
 				},
 				| SendingEvent::Edu(edu) =>
 					if appservice.receive_ephemeral {
-						if let Ok(edu) = serde_json::from_slice(edu) {
+						if let Ok(edu) = serde_json::from_slice::<Raw<EphemeralData>>(edu) {
 							edu_jsons.push(edu);
 						}
 					},
 				| SendingEvent::Flush => {}, // flush only; no new content
 			}
+		}
+
+		if pdu_jsons.is_empty() && edu_jsons.is_empty() {
+			return Ok(Destination::Appservice(id));
 		}
 
 		let txn_hash = calculate_hash(events.iter().filter_map(|e| match e {
@@ -717,23 +918,14 @@ impl Service {
 
 		let txn_id = &*URL_SAFE_NO_PAD.encode(txn_hash);
 
-		//debug_assert!(pdu_jsons.len() + edu_jsons.len() > 0, "sending empty
-		// transaction");
+		let mut request =
+			ruma::api::appservice::event::push_events::v1::Request::new(txn_id.into(), pdu_jsons);
+		request.ephemeral = edu_jsons;
+		request.to_device = Vec::new(); // TODO
 
-		match self
-			.send_appservice_request(
-				appservice,
-				ruma::api::appservice::event::push_events::v1::Request {
-					events: pdu_jsons,
-					txn_id: txn_id.into(),
-					ephemeral: edu_jsons,
-					to_device: Vec::new(), // TODO
-				},
-			)
-			.await
-		{
+		match self.send_appservice_request(appservice, request).await {
 			| Ok(_) => Ok(Destination::Appservice(id)),
-			| Err(e) => Err((Destination::Appservice(id), e)),
+			| Err(e) => Err((Destination::Appservice(id), Box::new(e))),
 		}
 	}
 
@@ -754,7 +946,7 @@ impl Service {
 		let Ok(pusher) = self.services.pusher.get_pusher(&user_id, &pushkey).await else {
 			return Err((
 				Destination::Push(user_id.clone(), pushkey.clone()),
-				err!(Database(error!(%user_id, ?pushkey, "Missing pusher"))),
+				Box::new(err!(Database(error!(%user_id, ?pushkey, "Missing pusher")))),
 			));
 		};
 
@@ -779,7 +971,8 @@ impl Service {
 		}
 
 		for pdu in pdus {
-			// Redacted events are not notification targets (we don't send push for them)
+			// Redacted events are not notification targets (we don't send push
+			// for them)
 			if pdu.is_redacted() {
 				continue;
 			}
@@ -851,19 +1044,37 @@ impl Service {
 
 		let txn_hash = calculate_hash(preimage);
 		let txn_id = &*URL_SAFE_NO_PAD.encode(txn_hash);
-		let request = send_transaction_message::v1::Request {
-			transaction_id: txn_id.into(),
-			origin: self.server.name.clone(),
-			origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
-			pdus,
-			edus,
-		};
+		let mut request = send_transaction_message::v1::Request::new(
+			txn_id.into(),
+			self.server.name.clone(),
+			MilliSecondsSinceUnixEpoch::now(),
+		);
+		request.pdus = pdus;
+		request.edus = edus;
+		let pdu_count = request.pdus.len();
+		let edu_count = request.edus.len();
 
+		debug_info!(
+			%txn_id,
+			pdus=pdu_count,
+			edus=edu_count,
+			%server,
+			"Sending transaction to remote"
+		);
+		let start = Instant::now();
 		let result = self
 			.services
 			.federation
-			.execute_on(&self.services.client.sender, &server, request)
+			.execute_signed(&self.services.client.sender, &server, request)
 			.await;
+		debug_info!(
+			%txn_id,
+			pdus=pdu_count,
+			edus=edu_count,
+			elapsed=?start.elapsed(),
+			%server,
+			"Finished sending transaction"
+		);
 
 		for (event_id, result) in result.iter().flat_map(|resp| resp.pdus.iter()) {
 			if let Err(e) = result {
@@ -878,46 +1089,24 @@ impl Service {
 		}
 
 		match result {
-			| Err(error) => Err((Destination::Federation(server), error)),
+			| Err(error) => Err((Destination::Federation(server), Box::new(error))),
 			| Ok(_) => Ok(Destination::Federation(server)),
 		}
 	}
 
-	/// This does not return a full `Pdu` it is only to satisfy ruma's types.
-	pub async fn convert_to_outgoing_federation_event(
+	/// Converts and sanitises an outgoing PDU object for federation
+	/// transmission.
+	pub fn convert_to_outgoing_federation_event(
 		&self,
 		mut pdu_json: CanonicalJsonObject,
-	) -> Box<RawJsonValue> {
-		if let Some(unsigned) = pdu_json
-			.get_mut("unsigned")
-			.and_then(|val| val.as_object_mut())
-		{
-			unsigned.remove("transaction_id");
-		}
+	) -> impl Future<Output = Box<RawJsonValue>> {
+		// We don't support any room versions that have the event_id in the PDU
+		// JSON, so we can safely remove it here.
+		pdu_json.remove("event_id");
+		pdu_json.remove("unsigned");
 
-		// room v3 and above removed the "event_id" field from remote PDU format
-		if let Some(room_id) = pdu_json
-			.get("room_id")
-			.and_then(|val| RoomId::parse(val.as_str()?).ok())
-		{
-			match self.services.state.get_room_version(room_id).await {
-				| Ok(room_version_id) => match room_version_id {
-					| RoomVersionId::V1 | RoomVersionId::V2 => {},
-					| _ => _ = pdu_json.remove("event_id"),
-				},
-				| Err(_) => _ = pdu_json.remove("event_id"),
-			}
-		} else {
-			pdu_json.remove("event_id");
-		}
-
-		// TODO: another option would be to convert it to a canonical string to validate
-		// size and return a Result<Raw<...>>
-		// serde_json::from_str::<Raw<_>>(
-		//     ruma::serde::to_canonical_json_string(pdu_json).expect("CanonicalJson is
-		// valid serde_json::Value"), )
-		// .expect("Raw::from_value always works")
-
-		to_raw_value(&pdu_json).expect("CanonicalJson is valid serde_json::Value")
+		std::future::ready(
+			to_raw_value(&pdu_json).expect("CanonicalJson is valid serde_json::Value"),
+		)
 	}
 }

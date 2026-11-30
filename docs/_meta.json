@@ -2,7 +2,12 @@
     {
         "type": "file",
         "name": "introduction",
-        "label": "Continuwuity"
+        "label": "Introduction"
+    },
+    {
+        "type": "dir",
+        "name": "deploying",
+        "label": "Deploying"
     },
     {
         "type": "file",
@@ -11,8 +16,8 @@
     },
     {
         "type": "dir",
-        "name": "deploying",
-        "label": "Deploying"
+        "name": "authentication",
+        "label": "Authentication"
     },
     {
         "type": "dir",
@@ -36,8 +41,8 @@
     },
     {
         "type": "dir",
-        "name": "advanced",
-        "label": "Advanced"
+        "name": "guides",
+        "label": "Guides"
     },
     "security",
     {

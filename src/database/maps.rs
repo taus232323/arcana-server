@@ -50,6 +50,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "clientid_clientmetadata",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "disabledroomids",
 		..descriptor::RANDOM_SMALL
 	},
@@ -121,6 +125,22 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "openidsubject_localpart",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "openidsubject_currentpictureurl",
+		..descriptor::DROPPED
+	},
+	Descriptor {
+		name: "openidsubjectprofilefield_url",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "fallbackkeyid_fallbackkey",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "passwordresettoken_info",
 		..descriptor::RANDOM_SMALL
 	},
@@ -135,6 +155,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 		val_size_hint: Some(1520),
 		block_size: 2048,
 		index_size: 512,
+		..descriptor::SEQUENTIAL
+	},
+	Descriptor {
+		name: "pduid_unredactedcontent",
+		key_size_hint: Some(16),
 		..descriptor::SEQUENTIAL
 	},
 	Descriptor {
@@ -158,8 +183,16 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM
 	},
 	Descriptor {
+		name: "refreshtoken_refreshtokeninfo",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "registrationtoken_info",
 		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "remoteuserid_remoteuser",
+		..descriptor::RANDOM
 	},
 	Descriptor {
 		name: "roomid_invitedcount",
@@ -171,6 +204,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "roomid_joinedcount",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "roomid_lasttimelinecount",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -188,17 +225,20 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "roomid_mindepth",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "roomserverids",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
 		name: "roomsynctoken_shortstatehash",
-		file_shape: 3,
-		val_size_hint: Some(8),
-		block_size: 512,
-		compression_level: 3,
-		bottommost_level: Some(6),
-		..descriptor::SEQUENTIAL
+		..descriptor::DROPPED
+	},
+	Descriptor {
+		name: "roomts_pduid",
+		..descriptor::SEQUENTIAL_SMALL
 	},
 	Descriptor {
 		name: "roomuserdataid_accountdata",
@@ -244,7 +284,15 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
-		name: "server_signingkeys",
+		name: "senderkey_webpushbackoff",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "senderkey_webpushstate",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "servernamekeyid_response",
 		..descriptor::RANDOM
 	},
 	Descriptor {
@@ -312,6 +360,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "rejectedeventids",
+		key_size_hint: Some(48),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "statehash_shortstatehash",
 		val_size_hint: Some(8),
 		..descriptor::RANDOM
@@ -359,11 +412,23 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "userdeviceid_previoustoken",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "userdevicesessionid_uiaainfo",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
 		name: "userdevicetxnid_response",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "userdeviceid_oauthsessioninfo",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "userdeviceid_tokenexpires",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -376,6 +441,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "userid_blurhash",
+		..descriptor::DROPPED
+	},
+	Descriptor {
+		name: "userid_deactivated",
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
@@ -443,6 +512,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "roomuserid_lastnotificationread",
+		..descriptor::RANDOM
+	},
+	Descriptor {
 		name: "userroomid_highlightcount",
 		..descriptor::RANDOM
 	},
@@ -468,6 +541,10 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "userroomid_invitesender",
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "websessionid_session",
 		..descriptor::RANDOM_SMALL
 	},
 ];

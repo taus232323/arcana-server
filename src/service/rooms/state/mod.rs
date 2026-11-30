@@ -1,7 +1,7 @@
-use std::{collections::HashMap, fmt::Write, iter::once, sync::Arc};
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 use async_trait::async_trait;
-use conduwuit::{RoomVersion, debug};
+use conduwuit::{debug, utils::stream::WidebandExt};
 use conduwuit_core::{
 	Event, PduEvent, Result, err,
 	result::FlatOk,
@@ -18,19 +18,19 @@ use futures::{
 };
 use ruma::{
 	EventId, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId, UserId,
-	events::{
-		AnyStrippedStateEvent, StateEventType, TimelineEventType,
-		room::create::RoomCreateEventContent,
-	},
-	serde::Raw,
+	api::federation::membership::RawStrippedState,
+	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
+	room_version_rules::RoomVersionRules,
 };
 
 use crate::{
-	Dep, globals, rooms,
+	Dep, globals,
 	rooms::{
+		self,
 		short::{ShortEventId, ShortStateHash},
 		state_compressor::{CompressedState, parse_compressed_state_event},
 	},
+	sending, sync,
 };
 
 pub struct Service {
@@ -42,10 +42,11 @@ pub struct Service {
 struct Services {
 	globals: Dep<globals::Service>,
 	short: Dep<rooms::short::Service>,
-	spaces: Dep<rooms::spaces::Service>,
 	state_cache: Dep<rooms::state_cache::Service>,
 	state_accessor: Dep<rooms::state_accessor::Service>,
 	state_compressor: Dep<rooms::state_compressor::Service>,
+	sending: Dep<sending::Service>,
+	sync: Dep<sync::Service>,
 	timeline: Dep<rooms::timeline::Service>,
 }
 
@@ -66,12 +67,13 @@ impl crate::Service for Service {
 			services: Services {
 				globals: args.depend::<globals::Service>("globals"),
 				short: args.depend::<rooms::short::Service>("rooms::short"),
-				spaces: args.depend::<rooms::spaces::Service>("rooms::spaces"),
 				state_cache: args.depend::<rooms::state_cache::Service>("rooms::state_cache"),
 				state_accessor: args
 					.depend::<rooms::state_accessor::Service>("rooms::state_accessor"),
 				state_compressor: args
 					.depend::<rooms::state_compressor::Service>("rooms::state_compressor"),
+				sending: args.depend::<sending::Service>("sending"),
+				sync: args.depend::<sync::Service>("sync"),
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 			},
 			db: Data {
@@ -109,7 +111,7 @@ impl Service {
 			.then(|shorteventid| {
 				self.services
 					.short
-					.get_eventid_from_short::<Box<_>>(shorteventid)
+					.get_eventid_from_short::<OwnedEventId>(shorteventid)
 			})
 			.ignore_err();
 
@@ -128,16 +130,8 @@ impl Service {
 
 					self.services
 						.state_cache
-						.update_membership(room_id, user_id, &pdu, false)
+						.update_membership(room_id, &user_id, &pdu, false)
 						.await?;
-				},
-				| TimelineEventType::SpaceChild => {
-					self.services
-						.spaces
-						.roomid_spacehierarchy_cache
-						.lock()
-						.await
-						.remove(room_id);
 				},
 				| _ => continue,
 			}
@@ -146,6 +140,8 @@ impl Service {
 		self.services.state_cache.update_joined_count(room_id).await;
 
 		self.set_room_state(room_id, shortstatehash, state_lock);
+
+		self.services.sync.wake_all_joined(room_id).await;
 
 		Ok(())
 	}
@@ -174,47 +170,50 @@ impl Service {
 
 		let state_hash = calculate_hash(state_ids_compressed.iter().map(|s| &s[..]));
 
-		let (shortstatehash, already_existed) = self
-			.services
-			.short
-			.get_or_create_shortstatehash(&state_hash)
-			.await;
-
-		if !already_existed {
-			let states_parents = match previous_shortstatehash {
-				| Ok(p) =>
-					self.services
-						.state_compressor
-						.load_shortstatehash_info(p)
-						.await?,
-				| _ => Vec::new(),
-			};
-
-			let (statediffnew, statediffremoved) =
-				if let Some(parent_stateinfo) = states_parents.last() {
-					let statediffnew: CompressedState = state_ids_compressed
-						.difference(&parent_stateinfo.full_state)
-						.copied()
-						.collect();
-
-					let statediffremoved: CompressedState = parent_stateinfo
-						.full_state
-						.difference(&state_ids_compressed)
-						.copied()
-						.collect();
-
-					(Arc::new(statediffnew), Arc::new(statediffremoved))
-				} else {
-					(state_ids_compressed, Arc::new(CompressedState::new()))
+		let shortstatehash =
+			if let Ok(existing) = self.services.short.get_shortstatehash(&state_hash).await {
+				existing
+			} else {
+				let states_parents = match previous_shortstatehash {
+					| Ok(p) =>
+						self.services
+							.state_compressor
+							.load_shortstatehash_info(p)
+							.await?,
+					| _ => Vec::new(),
 				};
-			self.services.state_compressor.save_state_from_diff(
-				shortstatehash,
-				statediffnew,
-				statediffremoved,
-				1_000_000, // high number because no state will be based on this one
-				states_parents,
-			)?;
-		}
+
+				let (statediffnew, statediffremoved) =
+					if let Some(parent_stateinfo) = states_parents.last() {
+						let statediffnew: CompressedState = state_ids_compressed
+							.difference(&parent_stateinfo.full_state)
+							.copied()
+							.collect();
+
+						let statediffremoved: CompressedState = parent_stateinfo
+							.full_state
+							.difference(&state_ids_compressed)
+							.copied()
+							.collect();
+
+						(Arc::new(statediffnew), Arc::new(statediffremoved))
+					} else {
+						(state_ids_compressed, Arc::new(CompressedState::new()))
+					};
+
+				let new_shortstatehash = self.services.globals.next_count()?;
+				self.services.state_compressor.save_state_from_diff(
+					new_shortstatehash,
+					statediffnew,
+					statediffremoved,
+					1_000_000, // high number because no state will be based on this one
+					states_parents,
+				)?;
+				self.services
+					.short
+					.set_shortstatehash(&state_hash, new_shortstatehash);
+				new_shortstatehash
+			};
 
 		self.db
 			.shorteventid_shortstatehash
@@ -268,14 +267,11 @@ impl Service {
 					.compress_state_event(shortstatekey, &new_pdu.event_id)
 					.await;
 
-				let replaces = states_parents
-					.last()
-					.map(|info| {
-						info.full_state
-							.iter()
-							.find(|bytes| bytes.starts_with(&shortstatekey.to_be_bytes()))
-					})
-					.unwrap_or_default();
+				let replaces = states_parents.last().map_or_default(|info| {
+					info.full_state
+						.iter()
+						.find(|bytes| bytes.starts_with(&shortstatekey.to_be_bytes()))
+				});
 
 				if Some(&new) == replaces {
 					return Ok(previous_shortstatehash.expect("must exist"));
@@ -308,39 +304,62 @@ impl Service {
 	}
 
 	#[tracing::instrument(skip_all, level = "debug")]
-	pub async fn summary_stripped<'a, E>(
+	pub async fn summary_stripped(
 		&self,
-		event: &'a E,
+		event: &PduEvent,
 		room_id: &RoomId,
-	) -> Vec<Raw<AnyStrippedStateEvent>>
-	where
-		E: Event + Send + Sync,
-		&'a E: Event + Send,
-	{
-		let cells = [
+		target_user: &UserId,
+		federation: bool,
+	) -> Vec<RawStrippedState> {
+		let mut state_events = [
 			(&StateEventType::RoomCreate, ""),
 			(&StateEventType::RoomJoinRules, ""),
 			(&StateEventType::RoomCanonicalAlias, ""),
 			(&StateEventType::RoomName, ""),
 			(&StateEventType::RoomAvatar, ""),
-			(&StateEventType::RoomMember, event.sender().as_str()), // Add recommended events
+			(&StateEventType::RoomMember, event.sender().as_str()),
 			(&StateEventType::RoomEncryption, ""),
 			(&StateEventType::RoomTopic, ""),
-		];
+		]
+		.to_vec();
 
-		let fetches = cells.into_iter().map(|(event_type, state_key)| {
-			self.services
-				.state_accessor
-				.room_state_get(room_id, event_type, state_key)
-		});
+		if target_user != event.sender() {
+			state_events.push((&StateEventType::RoomMember, target_user.as_str()));
+		}
+
+		let fetches = state_events
+			.into_iter()
+			.map(async |(event_type, state_key)| {
+				if event.event_type() == &TimelineEventType::from(event_type.clone())
+					&& event.state_key() == Some(state_key)
+				{
+					Ok(event.clone())
+				} else {
+					self.services
+						.state_accessor
+						.room_state_get(room_id, event_type, state_key)
+						.await
+				}
+			});
 
 		join_all(fetches)
 			.await
 			.into_iter()
 			.filter_map(Result::ok)
-			.map(Event::into_format)
-			.chain(once(event.to_format()))
+			.stream()
+			.wide_then(async |pdu| {
+				let formatted = if federation {
+					self.services
+						.sending
+						.convert_to_outgoing_federation_event(pdu.to_canonical_object())
+						.await
+				} else {
+					serde_json::value::to_raw_value(&pdu).unwrap()
+				};
+				RawStrippedState::Pdu(formatted)
+			})
 			.collect()
+			.await
 	}
 
 	/// Set the state hash to a new version, but does not update state_cache.
@@ -378,20 +397,34 @@ impl Service {
 			.deserialized()
 	}
 
+	pub fn all_forward_extremities(
+		&self,
+	) -> impl Stream<Item = (OwnedRoomId, OwnedEventId)> + Send {
+		self.db
+			.roomid_pduleaves
+			.keys()
+			.map_ok(|(room_id, event_id): (OwnedRoomId, OwnedEventId)| (room_id, event_id))
+			.ignore_err()
+	}
+
 	pub fn get_forward_extremities<'a>(
 		&'a self,
 		room_id: &'a RoomId,
-	) -> impl Stream<Item = &'a EventId> + Send + 'a {
+	) -> impl Stream<Item = OwnedEventId> + Send + 'a {
 		let prefix = (room_id, Interfix);
 
 		self.db
 			.roomid_pduleaves
 			.keys_prefix(&prefix)
-			.map_ok(|(_, event_id): (Ignore, &EventId)| event_id)
+			.map_ok(|(_, event_id): (Ignore, OwnedEventId)| event_id)
 			.ignore_err()
 	}
 
-	pub async fn set_forward_extremities<'a, I>(
+	/// Replaces the forward extremity set whole-sale.
+	///
+	/// This should only be done during room joins, where our only source of
+	/// extremities is the join itself.
+	pub async fn replace_forward_extremities<'a, I>(
 		&'a self,
 		room_id: &'a RoomId,
 		event_ids: I,
@@ -399,6 +432,15 @@ impl Service {
 	) where
 		I: Iterator<Item = &'a EventId> + Send + 'a,
 	{
+		self.clear_forward_extremities(room_id).await;
+
+		for event_id in event_ids {
+			let key = (room_id, event_id);
+			self.db.roomid_pduleaves.put_raw(key, []);
+		}
+	}
+
+	pub async fn clear_forward_extremities(&self, room_id: &RoomId) {
 		let prefix = (room_id, Interfix);
 		self.db
 			.roomid_pduleaves
@@ -406,15 +448,22 @@ impl Service {
 			.ignore_err()
 			.ready_for_each(|key| self.db.roomid_pduleaves.remove(key))
 			.await;
+	}
 
-		for event_id in event_ids {
-			let key = (room_id, event_id);
-			self.db.roomid_pduleaves.put_raw(key, event_id);
-		}
+	/// Appends a forward extremity to the extremity tracker.
+	pub fn add_forward_extremity(&self, room_id: &RoomId, event_id: &EventId) {
+		let key = (room_id, event_id);
+		self.db.roomid_pduleaves.put_raw(key, []);
+	}
+
+	/// Removes a forward extremity from the extremity tracker.
+	pub fn remove_forward_extremity(&self, room_id: &RoomId, event_id: &EventId) {
+		let key = (room_id, event_id);
+		self.db.roomid_pduleaves.del(key);
 	}
 
 	/// This fetches auth events from the current state.
-	#[tracing::instrument(skip(self, content, room_version), level = "trace")]
+	#[tracing::instrument(skip(self, content, room_version_rules), level = "trace")]
 	pub async fn get_auth_events(
 		&self,
 		room_id: &RoomId,
@@ -422,14 +471,19 @@ impl Service {
 		sender: &UserId,
 		state_key: Option<&str>,
 		content: &serde_json::value::RawValue,
-		room_version: &RoomVersion,
+		room_version_rules: &RoomVersionRules,
 	) -> Result<StateMap<PduEvent>> {
 		let Ok(shortstatehash) = self.get_room_shortstatehash(room_id).await else {
 			return Ok(HashMap::new());
 		};
 
-		let auth_types =
-			state_res::auth_types_for_event(kind, sender, state_key, content, room_version)?;
+		let auth_types = state_res::auth_types_for_event(
+			kind,
+			sender,
+			state_key,
+			content,
+			room_version_rules,
+		)?;
 		debug!(?auth_types, "Auth types for event");
 		let sauthevents: HashMap<_, _> = auth_types
 			.iter()

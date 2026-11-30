@@ -15,7 +15,9 @@ use ruma::{
 			member::{MembershipState, RoomMemberEventContent},
 		},
 	},
-	int, room_id, uint, user_id,
+	int, room_id,
+	room_version_rules::RoomVersionRules,
+	uint, user_id,
 };
 use serde_json::{
 	json,
@@ -24,7 +26,7 @@ use serde_json::{
 
 use super::auth_types_for_event;
 use crate::{
-	Result, RoomVersion, info,
+	Result, info,
 	matrix::{Event, EventTypeExt, Pdu, StateMap, pdu::EventHash},
 };
 
@@ -84,8 +86,8 @@ pub(crate) async fn do_check(
 	// event_id -> StateMap<OwnedEventId>
 	let mut state_at_event: HashMap<OwnedEventId, StateMap<OwnedEventId>> = HashMap::new();
 
-	// Resolve the current state and add it to the state_at_event map then continue
-	// on in "time"
+	// Resolve the current state and add it to the state_at_event map then
+	// continue on in "time"
 	for node in super::lexicographical_topological_sort(&graph, &|_id| async {
 		Ok((int!(0), MilliSecondsSinceUnixEpoch(uint!(0))))
 	})
@@ -133,9 +135,15 @@ pub(crate) async fn do_check(
 			let event_map = &event_map;
 			let fetch = |id: OwnedEventId| ready(event_map.get(&id).cloned());
 			let exists = |id: OwnedEventId| ready(event_map.get(&id).is_some());
-			let resolved =
-				super::resolve(&RoomVersionId::V6, state_sets, &auth_chain_sets, &fetch, &exists)
-					.await;
+			let resolved = super::resolve(
+				&RoomVersionRules::V6,
+				state_sets,
+				&auth_chain_sets,
+				&fetch,
+				&exists,
+				&not_rejected,
+			)
+			.await;
 
 			match resolved {
 				| Ok(state) => state,
@@ -154,7 +162,7 @@ pub(crate) async fn do_check(
 			fake_event.sender(),
 			fake_event.state_key(),
 			fake_event.content(),
-			&RoomVersion::V6,
+			&RoomVersionRules::V6,
 		)
 		.unwrap();
 
@@ -165,8 +173,9 @@ pub(crate) async fn do_check(
 			}
 		}
 
-		// TODO The event is just remade, adding the auth_events and prev_events here
-		// the `to_pdu_event` was split into `init` and the fn below, could be better
+		// TODO The event is just remade, adding the auth_events and prev_events
+		// here the `to_pdu_event` was split into `init` and the fn below,
+		// could be better
 		let e = fake_event;
 		let ev_id = e.event_id();
 		let event = to_pdu_event(
@@ -355,6 +364,8 @@ impl TestStore<Pdu> {
 	}
 }
 
+pub(crate) async fn not_rejected(_: OwnedEventId) -> bool { false }
+
 pub(crate) fn event_id(id: &str) -> OwnedEventId {
 	if id.contains('$') {
 		return id.try_into().unwrap();
@@ -407,6 +418,7 @@ pub(crate) fn to_init_pdu_event(
 		content,
 		origin: None,
 		redacts: None,
+		sticky: None,
 		unsigned: None,
 		auth_events: vec![],
 		prev_events: vec![],
@@ -455,6 +467,7 @@ where
 		content,
 		origin: None,
 		redacts: None,
+		sticky: None,
 		unsigned: None,
 		auth_events,
 		prev_events,

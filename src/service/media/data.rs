@@ -6,9 +6,10 @@ use conduwuit::{
 };
 use database::{Database, Interfix, Map};
 use futures::StreamExt;
-use ruma::{Mxc, OwnedMxcUri, UserId, http_headers::ContentDisposition};
+use ruma::{OwnedMxcUri, OwnedUserId, UserId, http_headers::ContentDisposition};
 
 use super::{preview::UrlPreviewData, thumbnail::Dim};
+use crate::media::mxc::Mxc;
 
 pub(crate) struct Data {
 	mediaid_file: Arc<Map>,
@@ -41,7 +42,7 @@ impl Data {
 		content_type: Option<&str>,
 	) -> Result<Vec<u8>> {
 		let dim: &[u32] = &[dim.width, dim.height];
-		let key = (mxc, dim, content_disposition, content_type);
+		let key = (mxc, dim, content_disposition.map(ToString::to_string), content_type);
 		let key = database::serialize_key(key)?;
 		self.mediaid_file.insert(&key, []);
 		if let Some(user) = user {
@@ -146,7 +147,7 @@ impl Data {
 		self.mediaid_user
 			.stream()
 			.ignore_err()
-			.ready_filter_map(|(key, user): (&str, &UserId)| {
+			.ready_filter_map(|(key, user): (&str, OwnedUserId)| {
 				(user == user_id).then(|| key.into())
 			})
 			.collect()
@@ -181,26 +182,11 @@ impl Data {
 		let mut value = Vec::<u8>::new();
 		value.extend_from_slice(&timestamp.as_secs().to_be_bytes());
 		value.push(0xFF);
-		value.extend_from_slice(
-			data.title
-				.as_ref()
-				.map(String::as_bytes)
-				.unwrap_or_default(),
-		);
+		value.extend_from_slice(data.title.as_ref().map_or_default(String::as_bytes));
 		value.push(0xFF);
-		value.extend_from_slice(
-			data.description
-				.as_ref()
-				.map(String::as_bytes)
-				.unwrap_or_default(),
-		);
+		value.extend_from_slice(data.description.as_ref().map_or_default(String::as_bytes));
 		value.push(0xFF);
-		value.extend_from_slice(
-			data.image
-				.as_ref()
-				.map(String::as_bytes)
-				.unwrap_or_default(),
-		);
+		value.extend_from_slice(data.image.as_ref().map_or_default(String::as_bytes));
 		value.push(0xFF);
 		value.extend_from_slice(&data.image_size.unwrap_or(0).to_be_bytes());
 		value.push(0xFF);
@@ -208,12 +194,7 @@ impl Data {
 		value.push(0xFF);
 		value.extend_from_slice(&data.image_height.unwrap_or(0).to_be_bytes());
 		value.push(0xFF);
-		value.extend_from_slice(
-			data.video
-				.as_ref()
-				.map(String::as_bytes)
-				.unwrap_or_default(),
-		);
+		value.extend_from_slice(data.video.as_ref().map_or_default(String::as_bytes));
 		value.push(0xFF);
 		value.extend_from_slice(&data.video_size.unwrap_or(0).to_be_bytes());
 		value.push(0xFF);
@@ -221,12 +202,7 @@ impl Data {
 		value.push(0xFF);
 		value.extend_from_slice(&data.video_height.unwrap_or(0).to_be_bytes());
 		value.push(0xFF);
-		value.extend_from_slice(
-			data.audio
-				.as_ref()
-				.map(String::as_bytes)
-				.unwrap_or_default(),
-		);
+		value.extend_from_slice(data.audio.as_ref().map_or_default(String::as_bytes));
 		value.push(0xFF);
 		value.extend_from_slice(&data.audio_size.unwrap_or(0).to_be_bytes());
 
@@ -246,6 +222,8 @@ impl Data {
 			Some(0) => None,
 			x => x,
 		};*/
+
+		// TODO(nex): Oh my god this is awful when can we kill it
 
 		let title = match values
 			.next()
@@ -345,6 +323,11 @@ impl Data {
 			video_height,
 			audio,
 			audio_size,
+			..Default::default() /* TODO(nex,silversys): This weird manual field
+			                      * de/serialisation just needs replacing with JSON storage to
+			                      * avoid this mess. This is consequently intentionally
+			                      * dropping information added later (like image alt text).
+			                      * I'll do it later. */
 		})
 	}
 }

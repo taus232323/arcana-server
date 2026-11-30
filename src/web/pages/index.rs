@@ -1,25 +1,32 @@
-use axum::{Router, extract::State, response::IntoResponse, routing::get};
+use axum::{Extension, Router, extract::State, routing::get};
 
-use crate::{WebError, template};
+use crate::{
+	pages::{Result, TemplateContext},
+	response, template,
+};
 
 pub(crate) fn build() -> Router<crate::State> {
 	Router::new()
-		.route("/", get(index))
-		.route("/_continuwuity/", get(index))
+		.route("/", get(get_index))
+		.route(&format!("{}/", crate::ROUTE_PREFIX), get(get_index))
+		.route(&format!("{}/_book", crate::ROUTE_PREFIX), get(get_book))
 }
 
-async fn index(State(services): State<crate::State>) -> Result<impl IntoResponse, WebError> {
-	template! {
-		struct Index use "index.html.j2" {
-			first_run: bool,
-			android_store_download: Option<String>,
-			android_fdroid_download: Option<String>,
-			ios_download: Option<String>
-		}
+template! {
+	struct Index use "index.html.j2" {
+		first_run: bool,
+		android_store_download: Option<String>,
+		android_fdroid_download: Option<String>,
+		ios_download: Option<String>
 	}
+}
 
-	Ok(Index::new(
-		&services,
+async fn get_index(
+	State(services): State<crate::State>,
+	Extension(context): Extension<TemplateContext>,
+) -> Result {
+	response!(Index::new(
+		context,
 		services.firstrun.is_first_run(),
 		services
 			.config
@@ -39,6 +46,13 @@ async fn index(State(services): State<crate::State>) -> Result<impl IntoResponse
 			.ios_download
 			.clone()
 			.map(|url| url.to_string()),
-	)
-	.into_response())
+	))
+}
+
+template! {
+	struct Book use "book.html.j2" {}
+}
+
+async fn get_book(Extension(context): Extension<TemplateContext>) -> Result {
+	response!(Book::new(context))
 }

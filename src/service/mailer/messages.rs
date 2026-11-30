@@ -10,12 +10,15 @@ pub trait MessageTemplate: Template {
 #[derive(Template)]
 #[template(path = "mail/change_email.txt")]
 pub struct ChangeEmail<'a> {
+	pub server_name: &'a str,
 	pub user_id: Option<&'a UserId>,
 	pub verification_link: String,
 }
 
 impl MessageTemplate for ChangeEmail<'_> {
-	fn subject(&self) -> String { "Подтверждение адреса электронной почты".to_owned() }
+	fn subject(&self) -> String {
+		"Подтверждение адреса электронной почты".to_owned()
+	}
 }
 
 #[derive(Template)]
@@ -113,6 +116,61 @@ impl MessageTemplate for PasswordReset {
 #[template(path = "mail/password_reset.html")]
 pub struct PasswordResetHtml {
 	pub verification_code: String,
+}
+
+#[derive(Template)]
+#[template(path = "mail/password_change.txt")]
+pub struct PasswordChange {
+	pub verification_code: String,
+}
+
+impl MessageTemplate for PasswordChange {
+	fn subject(&self) -> String {
+		"Подтверждение смены пароля".to_owned()
+	}
+
+	fn html_body(&self) -> Option<String> {
+		PasswordChangeHtml {
+			verification_code: self.verification_code.clone(),
+		}
+		.render()
+		.ok()
+	}
+}
+
+#[derive(Template)]
+#[template(path = "mail/password_change.html")]
+pub struct PasswordChangeHtml {
+	pub verification_code: String,
+}
+
+/// Link-based registration mail used by the upstream web account UI.
+/// Arcana clients use [`NewAccountCode`] instead.
+#[derive(Template)]
+#[template(path = "mail/new_account_link.txt")]
+pub struct NewAccountLink<'a> {
+	pub server_name: &'a str,
+	pub verification_link: String,
+}
+
+impl MessageTemplate for NewAccountLink<'_> {
+	fn subject(&self) -> String { "Подтверждение регистрации".to_owned() }
+}
+
+/// Link-based password reset used by the web account form.
+/// Arcana clients use [`PasswordReset`], which carries a one-time code.
+#[derive(Template)]
+#[template(path = "mail/password_reset_link.txt")]
+pub struct PasswordResetLink<'a> {
+	pub display_name: Option<&'a str>,
+	pub user_id: &'a UserId,
+	pub verification_link: String,
+}
+
+impl MessageTemplate for PasswordResetLink<'_> {
+	fn subject(&self) -> String {
+		format!("Запрос на сброс пароля для {}", self.user_id)
+	}
 }
 
 #[derive(Template)]

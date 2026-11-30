@@ -1,19 +1,17 @@
-use std::fmt::Write;
-
-use axum::{extract::State, Json};
+use axum::{Json, extract::State};
 use bytes::Bytes;
-use axum_client_ip::ClientIp;
 use conduwuit::{Err, Result, debug_info, err, utils};
 use conduwuit_service::Services;
 use lettre::{Address, message::Mailbox};
 use ruma::{OwnedClientSecret, OwnedDeviceId, OwnedSessionId, OwnedUserId, UserId};
-use ruma::push::Ruleset;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use service::mailer::messages;
+use service::{
+	mailer::messages,
+	users::{AccountStatus, DeviceToken, HashedPassword},
+};
 
-use super::{DEVICE_ID_LENGTH, TOKEN_LENGTH};
-use crate::Ruma;
+use crate::{Ruma, client::DEVICE_ID_LENGTH, client_ip::ClientIp};
 
 const RANDOM_USER_ID_LENGTH: usize = 10;
 
@@ -78,8 +76,8 @@ pub(crate) async fn get_register_available_route(
 					"Username {} is not valid: {e}",
 					body.username
 				))));
-		},
-	};
+			},
+		};
 
 	let lowercased_user_id = UserId::parse_with_server_name(
 		body.username.to_lowercase(),
@@ -87,13 +85,13 @@ pub(crate) async fn get_register_available_route(
 	)
 	.unwrap();
 
-	if services.users.exists(&user_id).await || services.users.exists(&lowercased_user_id).await {
+	if user_record_exists(&services, &user_id).await
+		|| user_record_exists(&services, &lowercased_user_id).await
+	{
 		return Err!(Request(UserInUse("User ID is not available.")));
 	}
 
-	Ok(ruma::api::client::account::get_username_availability::v3::Response {
-		available: true,
-	})
+	Ok(ruma::api::client::account::get_username_availability::v3::Response::new(true))
 }
 
 /// # `POST /_matrix/client/v3/register/email/requestToken`
@@ -138,17 +136,13 @@ pub(crate) async fn request_registration_token_via_email_route(
 		.threepid
 		.send_validation_code_email(
 			Mailbox::new(None, email),
-			|verification_code| messages::NewAccountCode {
-				verification_code,
-			},
+			|verification_code| messages::NewAccountCode { verification_code },
 			&client_secret,
 			body.send_attempt,
 		)
 		.await?;
 
-	Ok(Json(RegistrationEmailRequestTokenResponse {
-		sid: session.to_string(),
-	}))
+	Ok(Json(RegistrationEmailRequestTokenResponse { sid: session.to_string() }))
 }
 
 /// # `POST /_matrix/client/v3/register/email/submitToken`
@@ -173,9 +167,7 @@ pub(crate) async fn submit_registration_token_via_email_route(
 		.await
 		.map_err(|message| err!(Request(ThreepidAuthFailed("{message}"))))?;
 
-	Ok(Json(RegistrationEmailSubmitTokenResponse {
-		sid: body.sid,
-	}))
+	Ok(Json(RegistrationEmailSubmitTokenResponse { sid: body.sid }))
 }
 
 fn parse_registration_email(
@@ -233,7 +225,8 @@ pub(crate) async fn register_route(
 	let device_id = body.device_id.clone();
 	let initial_device_display_name = body.initial_device_display_name.clone();
 	let inhibit_login = body.inhibit_login;
-	let (submitted_email, supplied_username) = parse_registration_email(body.email.clone(), username)?;
+	let (submitted_email, supplied_username) =
+		parse_registration_email(body.email.clone(), username)?;
 
 	if services
 		.threepid
@@ -254,7 +247,7 @@ pub(crate) async fn register_route(
 	)
 	.await?;
 
-	if services.appservice.is_exclusive_user_id(&user_id).await && !emergency_mode_enabled {
+	if services.appservice.is_exclusive_user_id(&user_id) && !emergency_mode_enabled {
 		return Err!(Request(Exclusive("Username is reserved by an appservice.")));
 	}
 
@@ -271,70 +264,47 @@ pub(crate) async fn register_route(
 		)));
 	}
 
-	services.users.create(&user_id, Some(password.as_str()), None).await?;
-
-	// Associate the verified email with the new account. If another account sniped it in
-	// the small window between verification and creation, keep the account creation failure
-	// visible to the user.
+	let email_address = Address::try_from(email)
+		.map_err(|_| err!(Request(InvalidParam("Invalid email address."))))?;
+	// Display name (empty suffix by default), push rules, first-user admin and
+	// optional suspend-on-register live in create_local_account. Email is
+	// attached afterwards so a raced address stays a hard error.
+	services
+		.users
+		.create_local_account(
+			&user_id,
+			Some(HashedPassword::new(&password)?),
+			None,
+			Some(&client),
+			initial_device_display_name.as_deref(),
+		)
+		.await?;
 	services
 		.threepid
-		.associate_localpart_email(user_id.localpart(), email.as_str())
-		.await?;
-
-	let mut displayname = user_id.localpart().to_owned();
-	if !services.globals.new_user_displayname_suffix().is_empty() {
-		write!(displayname, " {}", services.globals.new_user_displayname_suffix())?;
-	}
-	services.users.set_displayname(&user_id, Some(displayname.clone()));
-
-	services
-		.account_data
-		.update(
-			None,
-			&user_id,
-			ruma::events::GlobalAccountDataEventType::PushRules.to_string().into(),
-			&serde_json::to_value(ruma::events::push_rules::PushRulesEvent {
-				content: ruma::events::push_rules::PushRulesEventContent {
-					global: Ruleset::server_default(&user_id),
-				},
-			})?,
-		)
+		.associate_localpart_email(user_id.localpart(), &email_address)
 		.await?;
 
 	let (token, device) = if !inhibit_login {
-		let device_id = device_id.unwrap_or_else(|| utils::random_string(DEVICE_ID_LENGTH).into());
-		let new_token = utils::random_string(TOKEN_LENGTH);
+		let device_id =
+			device_id.unwrap_or_else(|| utils::random_string(DEVICE_ID_LENGTH).into());
+		let access_token = DeviceToken::new_random();
+		let token = access_token.clone().into_token();
 
 		services
 			.users
 			.create_device(
 				&user_id,
-				&device_id,
-				&new_token,
+				Some(device_id.clone()),
+				Some(access_token),
 				initial_device_display_name,
 				Some(client.to_string()),
 			)
 			.await?;
 		debug_info!(%user_id, %device_id, "User account was created");
-		(Some(new_token), Some(device_id))
+		(Some(token), Some(device_id))
 	} else {
 		(None, None)
 	};
-
-	if services.server.config.admin_room_notices {
-		services
-			.admin
-			.notice(&format!("New user \"{user_id}\" registered on this server."))
-			.await;
-	}
-
-	let was_first_user = services.firstrun.empower_first_user(&user_id).await?;
-	if !was_first_user && services.config.suspend_on_register {
-		services
-			.users
-			.suspend_account(&user_id, &services.globals.server_user)
-			.await;
-	}
 
 	Ok(Json(json!({
 		"access_token": token,
@@ -369,7 +339,8 @@ async fn determine_registration_user_id(
 				if let Err(e) = user_id.validate_strict() {
 					if !emergency_mode_enabled {
 						return Err!(Request(InvalidUsername(debug_warn!(
-							"Username {supplied_username} contains disallowed characters or spaces: {e}"
+							"Username {supplied_username} contains disallowed characters or \
+							 spaces: {e}"
 						))));
 					}
 				}
@@ -395,7 +366,9 @@ async fn determine_registration_user_id(
 		)
 		.unwrap();
 
-		if services.users.exists(&user_id).await || services.users.exists(&lowercased_user_id).await {
+		if user_record_exists(services, &user_id).await
+			|| user_record_exists(services, &lowercased_user_id).await
+		{
 			return Err!(Request(UserInUse("User ID is not available.")));
 		}
 
@@ -408,9 +381,13 @@ async fn determine_registration_user_id(
 			)
 			.unwrap();
 
-			if !services.users.exists(&user_id).await {
+			if !user_record_exists(services, &user_id).await {
 				break Ok(user_id);
 			}
 		}
 	}
+}
+
+async fn user_record_exists(services: &Services, user_id: &UserId) -> bool {
+	!matches!(services.users.status(user_id).await, AccountStatus::NotFound)
 }

@@ -1,6 +1,6 @@
-pub mod blurhash;
 mod data;
 pub(super) mod migrations;
+pub mod mxc;
 mod preview;
 mod remote;
 mod tests;
@@ -10,14 +10,16 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use conduwuit::{
-	Err, Result, Server, debug, debug_error, debug_info, debug_warn, err, error, trace,
+	Err, Result, Server, debug, debug_error, debug_info, debug_warn, err, error,
+	metrics::KeyValue,
+	trace,
 	utils::{
 		self, MutexMap,
 		time::{self, TimeDirection},
 	},
 	warn,
 };
-use ruma::{Mxc, OwnedMxcUri, UserId, http_headers::ContentDisposition};
+use ruma::{OwnedMxcUri, UserId, http_headers::ContentDisposition};
 use tokio::{
 	fs,
 	io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -25,7 +27,7 @@ use tokio::{
 
 use self::data::{Data, Metadata};
 pub use self::thumbnail::Dim;
-use crate::{Dep, client, globals, moderation, sending};
+use crate::{Dep, client, globals, media::mxc::Mxc, moderation, sending};
 
 #[derive(Debug)]
 pub struct FileMeta {
@@ -110,7 +112,37 @@ impl Service {
 			err!(Database(error!("Failed to write media file for MXC {mxc} at key {key:?}: {e}")))
 		})?;
 
+		self.record_write(mxc, file.len());
+
 		Ok(())
+	}
+
+	fn record_write(&self, mxc: &Mxc<'_>, len: usize) {
+		self.services
+			.server
+			.metrics
+			.instruments
+			.media_write_size
+			.record(len.try_into().unwrap_or(u64::MAX), &[self.origin(mxc)]);
+	}
+
+	fn record_read(&self, mxc: &Mxc<'_>, len: usize) {
+		self.services
+			.server
+			.metrics
+			.instruments
+			.media_read_size
+			.record(len.try_into().unwrap_or(u64::MAX), &[self.origin(mxc)]);
+	}
+
+	fn origin(&self, mxc: &Mxc<'_>) -> KeyValue {
+		let origin = if self.services.globals.server_is_ours(mxc.server_name) {
+			"local"
+		} else {
+			"remote"
+		};
+
+		KeyValue::new("origin", origin)
 	}
 
 	/// Deletes a file in the database and from the media directory via an MXC
@@ -176,6 +208,8 @@ impl Service {
 				BufReader::new(fs::File::open(path).await?)
 					.read_to_end(&mut content)
 					.await?;
+
+				self.record_read(mxc, content.len());
 
 				Ok(Some(FileMeta {
 					content: Some(content),
@@ -313,7 +347,7 @@ impl Service {
 		}
 
 		if remote_mxcs.is_empty() {
-			return Err!(Database("Did not found any eligible MXCs to delete."));
+			return Err!(Database("Did not find any eligible MXCs to delete."));
 		}
 
 		debug_info!("Deleting media now {direction:?} {time_boundary:?}");
@@ -405,8 +439,8 @@ impl Service {
 	pub fn get_media_file_sha256(&self, key: &[u8]) -> PathBuf {
 		let mut r = self.get_media_dir();
 		// Using the hash of the base64 key as the filename
-		// This is to prevent the total length of the path from exceeding the maximum
-		// length in most filesystems
+		// This is to prevent the total length of the path from exceeding the
+		// maximum length in most filesystems
 		let digest = <sha2::Sha256 as sha2::Digest>::digest(key);
 		let encoded = encode_key(&digest);
 		r.push(encoded);

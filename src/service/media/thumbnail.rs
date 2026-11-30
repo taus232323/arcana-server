@@ -7,14 +7,15 @@
 
 use std::{cmp, num::Saturating as Sat};
 
-use conduwuit::{Result, checked, err, implement};
-use ruma::{Mxc, UInt, UserId, http_headers::ContentDisposition, media::Method};
+use conduwuit::{Result, checked, err};
+use ruma::{UInt, UserId, http_headers::ContentDisposition, media::Method};
 use tokio::{
 	fs,
 	io::{AsyncReadExt, AsyncWriteExt},
 };
 
 use super::{FileMeta, data::Metadata};
+use crate::media::mxc::Mxc;
 
 /// Dimension specification for a thumbnail.
 #[derive(Debug)]
@@ -43,6 +44,7 @@ impl super::Service {
 		//TODO: Dangling metadata in database if creation fails
 		let mut f = self.create_media_file(&key).await?;
 		f.write_all(file).await?;
+		self.record_write(mxc, file.len());
 
 		Ok(())
 	}
@@ -65,88 +67,93 @@ impl super::Service {
 		// 0, 0 because that's the original file
 		let dim = dim.normalized();
 
-		match self.db.search_file_metadata(mxc, &dim).await {
+		let thumbnail = match self.db.search_file_metadata(mxc, &dim).await {
 			| Ok(metadata) => self.get_thumbnail_saved(metadata).await,
 			| _ => match self.db.search_file_metadata(mxc, &Dim::default()).await {
 				| Ok(metadata) => self.get_thumbnail_generate(mxc, &dim, metadata).await,
 				| _ => Ok(None),
 			},
+		};
+
+		if let Ok(Some(FileMeta { content: Some(content), .. })) = &thumbnail {
+			self.record_read(mxc, content.len());
 		}
-	}
-}
 
-/// Using saved thumbnail
-#[implement(super::Service)]
-#[tracing::instrument(name = "saved", level = "debug", skip(self, data))]
-async fn get_thumbnail_saved(&self, data: Metadata) -> Result<Option<FileMeta>> {
-	let mut content = Vec::new();
-	let path = self.get_media_file(&data.key);
-	fs::File::open(path)
-		.await?
-		.read_to_end(&mut content)
-		.await?;
-
-	Ok(Some(into_filemeta(data, content)))
-}
-
-/// Generate a thumbnail
-#[cfg(feature = "media_thumbnail")]
-#[implement(super::Service)]
-#[tracing::instrument(name = "generate", level = "debug", skip(self, data))]
-async fn get_thumbnail_generate(
-	&self,
-	mxc: &Mxc<'_>,
-	dim: &Dim,
-	data: Metadata,
-) -> Result<Option<FileMeta>> {
-	let mut content = Vec::new();
-	let path = self.get_media_file(&data.key);
-	fs::File::open(path)
-		.await?
-		.read_to_end(&mut content)
-		.await?;
-
-	let Ok(image) = image::load_from_memory(&content) else {
-		// Couldn't parse file to generate thumbnail, send original
-		return Ok(Some(into_filemeta(data, content)));
-	};
-
-	if dim.width > image.width() || dim.height > image.height() {
-		return Ok(Some(into_filemeta(data, content)));
+		thumbnail
 	}
 
-	let mut thumbnail_bytes = Vec::new();
-	let thumbnail = thumbnail_generate(&image, dim)?;
-	let mut cursor = std::io::Cursor::new(&mut thumbnail_bytes);
-	thumbnail
-		.write_to(&mut cursor, image::ImageFormat::Png)
-		.map_err(|error| err!(error!(%error, "Error writing PNG thumbnail.")))?;
+	/// Using saved thumbnail
+	#[tracing::instrument(name = "saved", level = "debug", skip(self, data))]
+	async fn get_thumbnail_saved(&self, data: Metadata) -> Result<Option<FileMeta>> {
+		let mut content = Vec::new();
+		let path = self.get_media_file(&data.key);
+		fs::File::open(path)
+			.await?
+			.read_to_end(&mut content)
+			.await?;
 
-	// Save thumbnail in database so we don't have to generate it again next time
-	let thumbnail_key = self.db.create_file_metadata(
-		mxc,
-		None,
-		dim,
-		data.content_disposition.as_ref(),
-		data.content_type.as_deref(),
-	)?;
+		Ok(Some(into_filemeta(data, content)))
+	}
 
-	let mut f = self.create_media_file(&thumbnail_key).await?;
-	f.write_all(&thumbnail_bytes).await?;
+	/// Generate a thumbnail
+	#[cfg(feature = "media_thumbnail")]
+	#[tracing::instrument(name = "generate", level = "debug", skip(self, data))]
+	async fn get_thumbnail_generate(
+		&self,
+		mxc: &Mxc<'_>,
+		dim: &Dim,
+		data: Metadata,
+	) -> Result<Option<FileMeta>> {
+		let mut content = Vec::new();
+		let path = self.get_media_file(&data.key);
+		fs::File::open(path)
+			.await?
+			.read_to_end(&mut content)
+			.await?;
 
-	Ok(Some(into_filemeta(data, thumbnail_bytes)))
-}
+		let Ok(image) = image::load_from_memory(&content) else {
+			// Couldn't parse file to generate thumbnail, send original
+			return Ok(Some(into_filemeta(data, content)));
+		};
 
-#[cfg(not(feature = "media_thumbnail"))]
-#[implement(super::Service)]
-#[tracing::instrument(name = "fallback", level = "debug", skip_all)]
-async fn get_thumbnail_generate(
-	&self,
-	_mxc: &Mxc<'_>,
-	_dim: &Dim,
-	data: Metadata,
-) -> Result<Option<FileMeta>> {
-	self.get_thumbnail_saved(data).await
+		if dim.width > image.width() || dim.height > image.height() {
+			return Ok(Some(into_filemeta(data, content)));
+		}
+
+		let mut thumbnail_bytes = Vec::new();
+		let thumbnail = thumbnail_generate(&image, dim)?;
+		let mut cursor = std::io::Cursor::new(&mut thumbnail_bytes);
+		thumbnail
+			.write_to(&mut cursor, image::ImageFormat::Png)
+			.map_err(|error| err!(error!(%error, "Error writing PNG thumbnail.")))?;
+
+		// Save thumbnail in database so we don't have to generate it again next
+		// time
+		let thumbnail_key = self.db.create_file_metadata(
+			mxc,
+			None,
+			dim,
+			data.content_disposition.as_ref(),
+			data.content_type.as_deref(),
+		)?;
+
+		let mut f = self.create_media_file(&thumbnail_key).await?;
+		f.write_all(&thumbnail_bytes).await?;
+		self.record_write(mxc, thumbnail_bytes.len());
+
+		Ok(Some(into_filemeta(data, thumbnail_bytes)))
+	}
+
+	#[cfg(not(feature = "media_thumbnail"))]
+	#[tracing::instrument(name = "fallback", level = "debug", skip_all)]
+	async fn get_thumbnail_generate(
+		&self,
+		_mxc: &Mxc<'_>,
+		_dim: &Dim,
+		data: Metadata,
+	) -> Result<Option<FileMeta>> {
+		self.get_thumbnail_saved(data).await
+	}
 }
 
 #[cfg(feature = "media_thumbnail")]

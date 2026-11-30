@@ -48,14 +48,9 @@ jemalloc_stats = [
 	"conduwuit-core/jemalloc_stats",
 	"conduwuit-service/jemalloc_stats",
 ]
-ldap = [
-    "conduwuit-service/ldap"
-]
 release_max_log_level = [
 	"conduwuit-core/release_max_log_level",
 	"conduwuit-service/release_max_log_level",
-	"log/max_level_trace",
-	"log/release_max_level_info",
 	"tracing/max_level_trace",
 	"tracing/release_max_level_info",
 ]
@@ -66,35 +61,33 @@ zstd_compression = [
 ]
 
 [dependencies]
-async-trait.workspace = true
-axum-client-ip.workspace = true
-axum-extra.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+client-ip.workspace = true
 conduwuit-core.workspace = true
 conduwuit-macros.workspace = true
 conduwuit-service.workspace = true
 const-str.workspace = true
 ctor.workspace = true
+dtor.workspace = true
 futures.workspace = true
 hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-ipaddress.workspace = true
 itertools.workspace = true
 lettre.workspace = true
-log.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ruma.workspace = true
-serde_html_form.workspace = true
+ruminuwuity.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 sha1.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+wildmatch.workspace = true
 
 [lints]
 workspace = true

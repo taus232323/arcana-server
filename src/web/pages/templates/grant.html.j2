@@ -1,0 +1,79 @@
+{% extends "_layout.html.j2" %}
+{% import "_icons.html.j2" as icons %}
+
+{%- block head -%}
+<link rel="stylesheet" href="{{ crate::ROUTE_PREFIX }}/resources/grant.css">
+{%- endblock -%}
+
+{%- block title -%}
+Authorize client
+{%- endblock -%}
+
+{%- block content -%}
+{% let client_name = client_metadata.client_name.as_deref().unwrap_or("Unknown application") %}
+<div class="panel narrow">
+    <h1>Authorize {{ client_name }}</h1>
+    <div class="avatars">
+        <div class="red-avatar">
+            {{ user_avatar }}
+        </div>
+        <div class="separator" aria-hidden="true">
+            {{ icons::arrow_left_right() }}
+        </div>
+        {{ Avatar::for_client(client_metadata) }}
+    </div>
+
+    <div class="identity">
+        Signed in as <code>{{ user_id }}</code>. <a href="{{ crate::ROUTE_PREFIX }}/account/logout?{{ logout_query }}">Switch accounts</a>
+    </div>
+
+    <p>
+        <b>{{ client_name }}</b> (<a href="{{ client_metadata.client_uri }}">{{ client_metadata.client_uri.domain().unwrap() }}</a>)
+        {% if let Some(existing_session_info) = existing_session_info %}
+            would like temporary additional permissions to:
+            {{ scopes }}
+            {{ client_name }} already has permission to:
+            {{ ClientScopes { scopes: existing_session_info.scopes() } }}
+        {% else %}
+            would like your permission to:
+            {{ scopes }}
+        {% endif %}
+    </p>
+
+    {% if scopes.scopes.contains(&OAuthClientScope::ServerAdministration) %}
+        <p class="card danger">
+            ⚠️ {{ client_name }} wants to be able to administrate your homeserver. If it is untrustworthy,
+            it could use its administrator powers to cause severe damage to your homeserver's users and rooms.
+            Make sure you trust it fully before you continue.
+        </p>
+    {% endif %}
+
+    {% match (&client_metadata.policy_uri, &client_metadata.tos_uri) %}
+        {% when (Some(policy_uri), Some(tos_uri)) %}
+            <p>
+                {{ client_name }}'s <a href="{{ policy_uri }}">policies</a>
+                and <a href="{{ tos_uri }}">terms of service</a> apply.
+            </p>
+        {% when (Some(policy_uri), None) %}
+            <p>
+                {{ client_name }}'s <a href="{{ policy_uri }}">policies</a> apply.
+            </p>
+        {% when (None, Some(tos_uri)) %}
+            <p>
+                {{ client_name }}'s <a href="{{ tos_uri }}">terms of service</a> apply.
+            </p>
+        {% when (None, None) %}
+            <p>
+                Make sure you trust {{ client_name }} with access to your data.
+            </p>
+    {% endmatch %}
+
+    <form method="post">
+        <input type="hidden" name="stage" value="confirm">
+        {% if let Some(device_code) = device_code %}
+            <input type="hidden" name="device_code" value="{{ device_code }}">
+        {% endif %}
+        <button type="submit">Continue</button>
+    </form>
+</div>
+{%- endblock -%}

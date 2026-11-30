@@ -3,24 +3,38 @@ mod appservice;
 mod data;
 mod dest;
 mod sender;
+#[cfg(test)]
+mod tests;
 
 use std::{
+	collections::HashMap,
 	fmt::Debug,
 	hash::{DefaultHasher, Hash, Hasher},
 	iter::once,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use conduwuit::{
 	Result, Server, debug, debug_warn, err, error,
+	metrics::KeyValue,
 	smallvec::SmallVec,
 	utils::{ReadyExt, TryReadyExt, available_parallelism, math::usize_from_u64_truncated},
 	warn,
 };
-use futures::{FutureExt, Stream, StreamExt};
-use ruma::{RoomId, ServerName, UserId, api::OutgoingRequest};
-use tokio::{task, task::JoinSet};
+use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
+use ruma::{
+	OwnedServerName, RoomId, ServerName, UserId,
+	api::{
+		OutgoingRequest, auth_scheme::NoAuthentication,
+		federation::authentication::ServerSignatures, path_builder::PathBuilder,
+	},
+};
+use tokio::{task, task::JoinSet, time::sleep};
 
 use self::data::Data;
 pub use self::{
@@ -28,8 +42,13 @@ pub use self::{
 	sender::{EDU_LIMIT, PDU_LIMIT},
 };
 use crate::{
-	Dep, account_data, client, federation, globals, presence, pusher, rooms,
-	rooms::timeline::RawPduId, users,
+	Dep, account_data,
+	appservice::{NamespaceRegex, RegistrationInfo},
+	client,
+	federation::{self, FederationPathBuilderInput},
+	globals, presence, pusher,
+	rooms::{self, timeline::RawPduId},
+	users,
 };
 
 pub struct Service {
@@ -37,12 +56,13 @@ pub struct Service {
 	server: Arc<Server>,
 	services: Services,
 	channels: Vec<(loole::Sender<Msg>, loole::Receiver<Msg>)>,
+	workers_alive: AtomicUsize,
 }
 
 struct Services {
+	alias: Dep<rooms::alias::Service>,
 	client: Dep<client::Service>,
 	globals: Dep<globals::Service>,
-	state: Dep<rooms::state::Service>,
 	state_cache: Dep<rooms::state_cache::Service>,
 	user: Dep<rooms::user::Service>,
 	users: Dep<users::Service>,
@@ -75,6 +95,8 @@ pub type EduVec = SmallVec<[EduBuf; EDU_VEC_CAP]>;
 
 const EDU_BUF_CAP: usize = 128;
 const EDU_VEC_CAP: usize = 1;
+const WORKER_RESTART_DELAY: Duration = Duration::from_millis(2500);
+const WORKER_RESTART_DELAY_MAX: Duration = Duration::from_secs(30);
 
 #[async_trait]
 impl crate::Service for Service {
@@ -84,9 +106,9 @@ impl crate::Service for Service {
 			db: Data::new(&args),
 			server: args.server.clone(),
 			services: Services {
+				alias: args.depend::<rooms::alias::Service>("rooms::alias"),
 				client: args.depend::<client::Service>("client"),
 				globals: args.depend::<globals::Service>("globals"),
-				state: args.depend::<rooms::state::Service>("rooms::state"),
 				state_cache: args.depend::<rooms::state_cache::Service>("rooms::state_cache"),
 				user: args.depend::<rooms::user::Service>("rooms::user"),
 				users: args.depend::<users::Service>("users"),
@@ -99,36 +121,67 @@ impl crate::Service for Service {
 				federation: args.depend::<federation::Service>("federation"),
 			},
 			channels: (0..num_senders).map(|_| loole::unbounded()).collect(),
+			workers_alive: AtomicUsize::new(0),
 		}))
 	}
 
 	async fn worker(self: Arc<Self>) -> Result {
-		let mut senders =
-			self.channels
-				.iter()
-				.enumerate()
-				.fold(JoinSet::new(), |mut joinset, (id, _)| {
-					let self_ = self.clone();
-					let worker = self_.sender(id);
-					let worker = if self.unconstrained() {
-						task::unconstrained(worker).boxed()
-					} else {
-						worker.boxed()
+		if self.server.config.startup_netburst {
+			self.dispatch_queued(None).await;
+		}
+
+		let num_senders = self.channels.len();
+		let mut senders = JoinSet::new();
+		let mut shards = HashMap::new();
+		let mut started = vec![Instant::now(); num_senders];
+		let mut failures = vec![0_u32; num_senders];
+		let mut restarts = FuturesUnordered::new();
+		for id in 0..num_senders {
+			self.spawn_sender(&mut senders, &mut shards, id, false);
+		}
+
+		loop {
+			tokio::select! {
+				Some(ret) = senders.join_next_with_id() => {
+					self.workers_alive.fetch_sub(1, Ordering::Relaxed);
+					let (task_id, panicked) = match &ret {
+						| Ok((task_id, _)) => (*task_id, false),
+						| Err(error) => (error.id(), error.is_panic()),
 					};
+					let shard = shards.remove(&task_id).expect("sender worker has a shard");
 
-					let runtime = self.server.runtime();
-					let _abort = joinset.spawn_on(worker, runtime);
-					joinset
-				});
+					if panicked {
+						self.server
+							.metrics
+							.instruments
+							.sender_panics
+							.add(1, &[KeyValue::new("scope", "worker")]);
+					}
 
-		while let Some(ret) = senders.join_next_with_id().await {
-			match ret {
-				| Ok((id, _)) => {
-					debug!(?id, "sender worker finished");
+					if self.channels[shard].1.is_closed() || !self.server.running() {
+						debug!(shard, ?ret, "sender worker finished");
+						continue;
+					}
+
+					// A worker that ran a while before failing starts over from
+					// the shortest delay.
+					failures[shard] = if started[shard].elapsed() > WORKER_RESTART_DELAY_MAX {
+						1
+					} else {
+						failures[shard].saturating_add(1)
+					};
+					let delay = restart_delay(failures[shard]);
+					error!(shard, ?ret, ?delay, "sender worker unexpectedly finished, restarting");
+					restarts.push(sleep(delay).map(move |()| shard));
 				},
-				| Err(error) => {
-					error!(id = ?error.id(), ?error, "sender worker finished");
+				Some(shard) = restarts.next() => {
+					if !self.channels[shard].1.is_closed() && self.server.running() {
+						started[shard] = Instant::now();
+						self.spawn_sender(&mut senders, &mut shards, shard, true);
+					}
 				},
+				() = self.server.until_shutdown(), if !restarts.is_empty() => restarts.clear(),
+				else => break,
 			}
 		}
 
@@ -149,6 +202,25 @@ impl crate::Service for Service {
 }
 
 impl Service {
+	fn spawn_sender(
+		self: &Arc<Self>,
+		senders: &mut JoinSet<Result>,
+		shards: &mut HashMap<task::Id, usize>,
+		id: usize,
+		restarted: bool,
+	) {
+		let worker = self.clone().sender(id, restarted);
+		let worker = if crate::Service::unconstrained(&**self) {
+			task::unconstrained(worker).boxed()
+		} else {
+			worker.boxed()
+		};
+
+		let handle = senders.spawn_on(worker, self.server.runtime());
+		shards.insert(handle.id(), id);
+		self.workers_alive.fetch_add(1, Ordering::Relaxed);
+	}
+
 	#[tracing::instrument(skip(self, pdu_id, user, pushkey), level = "debug")]
 	pub fn send_pdu_push(&self, pdu_id: &RawPduId, user: &UserId, pushkey: String) -> Result {
 		let dest = Destination::Push(user.to_owned(), pushkey);
@@ -187,14 +259,12 @@ impl Service {
 	}
 
 	#[tracing::instrument(skip(self, servers, pdu_id), level = "debug")]
-	pub async fn send_pdu_servers<'a, S>(&self, servers: S, pdu_id: &RawPduId) -> Result
+	pub async fn send_pdu_servers<S>(&self, servers: S, pdu_id: &RawPduId) -> Result
 	where
-		S: Stream<Item = &'a ServerName> + Send + 'a,
+		S: Stream<Item = OwnedServerName> + Send,
 	{
 		let requests = servers
-			.map(|server| {
-				(Destination::Federation(server.into()), SendingEvent::Pdu(pdu_id.to_owned()))
-			})
+			.map(|server| (Destination::Federation(server), SendingEvent::Pdu(pdu_id.to_owned())))
 			.collect::<Vec<_>>()
 			.await;
 
@@ -221,6 +291,77 @@ impl Service {
 		})
 	}
 
+	#[tracing::instrument(skip(self, serialized), level = "debug")]
+	pub fn send_edu_appservice(&self, appservice_id: &str, serialized: EduBuf) -> Result {
+		let dest = Destination::Appservice(appservice_id.to_owned());
+		let event = SendingEvent::Edu(serialized);
+		let _cork = self.db.db.cork();
+		let keys = self.db.queue_requests(once((&event, &dest)));
+		self.dispatch(Msg {
+			dest,
+			event,
+			queue_id: keys.into_iter().next().expect("request queue key"),
+		})
+	}
+
+	#[tracing::instrument(skip(self, room_id, serialized), level = "debug")]
+	pub async fn send_edu_appservice_room(
+		&self,
+		room_id: &RoomId,
+		serialized: EduBuf,
+	) -> Result<()> {
+		self.send_edu_appservice_room_filtered(room_id, serialized, |_| true)
+			.await
+	}
+
+	#[tracing::instrument(skip(self, room_id, serialized, filter), level = "debug")]
+	pub async fn send_edu_appservice_room_filtered<F>(
+		&self,
+		room_id: &RoomId,
+		serialized: EduBuf,
+		filter: F,
+	) -> Result<()>
+	where
+		F: Fn(&RegistrationInfo) -> bool + Send,
+	{
+		let appservices: Vec<_> = self
+			.services
+			.appservice
+			.read()
+			.values()
+			.filter(|appservice| appservice.registration.receive_ephemeral && filter(appservice))
+			.cloned()
+			.collect();
+
+		for appservice in appservices {
+			let matching_aliases = |aliases: NamespaceRegex| {
+				self.services
+					.alias
+					.local_aliases_for_room(room_id)
+					.ready_any(move |room_alias| aliases.is_match(room_alias.as_str()))
+			};
+
+			if appservice.rooms.is_match(room_id.as_str())
+				|| self
+					.services
+					.state_cache
+					.appservice_in_room(room_id, &appservice)
+					.await
+				|| matching_aliases(appservice.aliases.clone()).await
+			{
+				_ = self
+					.send_edu_appservice(&appservice.registration.id, serialized.clone())
+					.inspect_err(|e| {
+						warn!(
+							"failed to send EDU to appservice {}: {e:?}",
+							appservice.registration.id
+						);
+					});
+			}
+		}
+		Ok(())
+	}
+
 	#[tracing::instrument(skip(self, room_id, serialized), level = "debug")]
 	pub async fn send_edu_room(&self, room_id: &RoomId, serialized: EduBuf) -> Result {
 		let servers = self
@@ -233,16 +374,13 @@ impl Service {
 	}
 
 	#[tracing::instrument(skip(self, servers, serialized), level = "debug")]
-	pub async fn send_edu_servers<'a, S>(&self, servers: S, serialized: EduBuf) -> Result
+	pub async fn send_edu_servers<S>(&self, servers: S, serialized: EduBuf) -> Result
 	where
-		S: Stream<Item = &'a ServerName> + Send + 'a,
+		S: Stream<Item = OwnedServerName> + Send,
 	{
 		let requests = servers
 			.map(|server| {
-				(
-					Destination::Federation(server.to_owned()),
-					SendingEvent::Edu(serialized.clone()),
-				)
+				(Destination::Federation(server), SendingEvent::Edu(serialized.clone()))
 			})
 			.collect::<Vec<_>>()
 			.await;
@@ -269,12 +407,11 @@ impl Service {
 	}
 
 	#[tracing::instrument(skip(self, servers), level = "debug")]
-	pub async fn flush_servers<'a, S>(&self, servers: S) -> Result<()>
+	pub async fn flush_servers<S>(&self, servers: S) -> Result<()>
 	where
-		S: Stream<Item = &'a ServerName> + Send + 'a,
+		S: Stream<Item = OwnedServerName> + Send,
 	{
 		servers
-			.map(ToOwned::to_owned)
 			.map(Destination::Federation)
 			.map(Ok)
 			.ready_try_for_each(|dest| {
@@ -289,30 +426,55 @@ impl Service {
 
 	/// Sends a request to a federation server
 	#[inline]
-	pub async fn send_federation_request<T>(
+	pub async fn send_federation_request<'i, T>(
 		&self,
 		dest: &ServerName,
 		request: T,
 	) -> Result<T::IncomingResponse>
 	where
-		T: OutgoingRequest + Debug + Send,
+		T: OutgoingRequest<
+				Authentication = ServerSignatures,
+				PathBuilder: PathBuilder<Input<'i>: FederationPathBuilderInput>,
+			> + Debug
+			+ Send,
 	{
 		self.services.federation.execute(dest, request).await
 	}
 
 	/// Like send_federation_request() but with a very large timeout
 	#[inline]
-	pub async fn send_synapse_request<T>(
+	pub async fn send_slow_federation_request<'i, T>(
 		&self,
 		dest: &ServerName,
 		request: T,
 	) -> Result<T::IncomingResponse>
 	where
-		T: OutgoingRequest + Debug + Send,
+		T: OutgoingRequest<
+				Authentication = ServerSignatures,
+				PathBuilder: PathBuilder<Input<'i>: FederationPathBuilderInput>,
+			> + Debug
+			+ Send,
+	{
+		self.services.federation.execute_slow(dest, request).await
+	}
+
+	/// Send an unauthenticated federation request with no X-Matrix header.
+	#[inline]
+	pub async fn send_unauthenticated_request<'i, T>(
+		&self,
+		dest: &ServerName,
+		request: T,
+	) -> Result<T::IncomingResponse>
+	where
+		T: OutgoingRequest<
+				Authentication = NoAuthentication,
+				PathBuilder: PathBuilder<Input<'i>: FederationPathBuilderInput>,
+			> + Debug
+			+ Send,
 	{
 		self.services
 			.federation
-			.execute_synapse(dest, request)
+			.execute_unauthenticated(dest, request)
 			.await
 	}
 
@@ -335,21 +497,18 @@ impl Service {
 						push_key.to_owned(),
 					))
 					.await;
-
-				Ok(())
 			},
 			| (Some(appservice_id), None, None) => {
 				self.db
 					.delete_all_requests_for(&Destination::Appservice(appservice_id.to_owned()))
 					.await;
-
-				Ok(())
 			},
 			| _ => {
 				debug_warn!("cleanup_events called with too many or too few arguments");
-				Ok(())
 			},
 		}
+
+		Ok(())
 	}
 
 	fn dispatch(&self, msg: Msg) -> Result {
@@ -360,10 +519,52 @@ impl Service {
 			.expect("missing sender worker channels")
 			.0;
 
+		let kind = match msg.event {
+			| SendingEvent::Pdu(_) => Some("pdu"),
+			| SendingEvent::Edu(_) => Some("edu"),
+			| SendingEvent::Flush => None,
+		};
+		if let Some(kind) = kind {
+			self.server
+				.metrics
+				.instruments
+				.sender_events_queued
+				.add(1, &[
+					KeyValue::new("destination", msg.dest.kind()),
+					KeyValue::new("kind", kind),
+				]);
+		}
+
 		debug_assert!(!sender.is_full(), "channel full");
 		debug_assert!(!sender.is_closed(), "channel closed");
 		sender.send(msg).map_err(|e| err!("{e}"))
 	}
+
+	/// Wakes workers for every destination that has unsent queued requests, so
+	/// a backlog with nothing in flight is drained without waiting for a new
+	/// event. Uses `SendingEvent::Flush` so a message racing with already-
+	/// buffered channel items cannot re-insert and duplicate a sent request.
+	async fn dispatch_queued(&self, shard: Option<usize>) {
+		for dest in self.db.queued_destinations().await {
+			let id = self.shard_id(&dest);
+			if shard.is_none_or(|shard| shard == id) {
+				self.channels[id]
+					.0
+					.send(Msg {
+						dest,
+						event: SendingEvent::Flush,
+						queue_id: Vec::new(),
+					})
+					.ok();
+			}
+		}
+	}
+
+	pub fn queue_depth(&self) -> usize {
+		self.channels.iter().map(|(sender, _)| sender.len()).sum()
+	}
+
+	pub fn workers_alive(&self) -> usize { self.workers_alive.load(Ordering::Relaxed) }
 
 	pub(super) fn shard_id(&self, dest: &Destination) -> usize {
 		if self.channels.len() <= 1 {
@@ -393,10 +594,18 @@ fn num_senders(args: &crate::Args<'_>) -> usize {
 		max_senders = max_senders.min(num_cores);
 	}
 
-	// If the user doesn't override the default 0, this is intended to then default
-	// to 1 for now as multiple senders is experimental.
-	args.server
-		.config
-		.sender_workers
-		.clamp(MIN_SENDERS, max_senders)
+	let worker_count = args.server.config.sender_workers;
+	if worker_count == 0 {
+		max_senders
+	} else {
+		worker_count.clamp(MIN_SENDERS, max_senders)
+	}
+}
+
+/// Delay before restarting a worker after its `failures`-th consecutive
+/// failure, doubling each time.
+fn restart_delay(failures: u32) -> Duration {
+	WORKER_RESTART_DELAY
+		.saturating_mul(2_u32.saturating_pow(failures.saturating_sub(1)))
+		.min(WORKER_RESTART_DELAY_MAX)
 }

@@ -2,15 +2,16 @@ use std::{any::Any, sync::Arc, time::Duration};
 
 use axum::{
 	Router,
-	extract::{DefaultBodyLimit, MatchedPath},
+	extract::{self, DefaultBodyLimit, FromRequestParts, MatchedPath, State},
 };
-use axum_client_ip::ClientIpSource;
 use conduwuit::{Result, Server, debug, error};
+use conduwuit_api::client_ip::ClientIp;
 use conduwuit_service::{Services, state::Guard};
 use http::{
 	HeaderValue, Method, StatusCode,
 	header::{self, HeaderName},
 };
+use opentelemetry_instrumentation_tower::http::server::LayerBuilder as OtelHttpLayerBuilder;
 use tower::ServiceBuilder;
 use tower_http::{
 	catch_panic::CatchPanicLayer,
@@ -20,7 +21,6 @@ use tower_http::{
 	timeout::{RequestBodyTimeoutLayer, ResponseBodyTimeoutLayer, TimeoutLayer},
 	trace::{DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
-use tracing::Level;
 
 use crate::{request, router};
 
@@ -50,20 +50,27 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 
 	let services_ = services.clone();
 	let layers = layers
+		.map_request(bound_method)
+		.layer(
+			OtelHttpLayerBuilder::builder()
+				.with_tracing(false)
+				.build()
+				.expect("valid HTTP metrics layer"),
+		)
 		.layer(SetSensitiveHeadersLayer::new([header::AUTHORIZATION]))
 		.layer(
 			TraceLayer::new_for_http()
 				.make_span_with(tracing_span::<_>)
-				.on_failure(DefaultOnFailure::new().level(Level::ERROR))
-				.on_request(DefaultOnRequest::new().level(Level::TRACE))
-				.on_response(DefaultOnResponse::new().level(Level::DEBUG)),
+				.on_failure(DefaultOnFailure::new().level(tracing::Level::ERROR))
+				.on_request(DefaultOnRequest::new().level(tracing::Level::TRACE))
+				.on_response(DefaultOnResponse::new().level(tracing::Level::DEBUG)),
 		)
+		.layer(axum::middleware::from_fn_with_state(Arc::clone(services), request_ip))
 		.layer(axum::middleware::from_fn_with_state(
 			Arc::clone(services),
 			request::auth_request,
 		))
 		.layer(axum::middleware::from_fn_with_state(Arc::clone(services), request::handle))
-		.layer(ClientIpSource::ConnectInfo.into_extension())
 		.layer(ResponseBodyTimeoutLayer::new(Duration::from_secs(
 			server.config.client_response_timeout,
 		)))
@@ -167,7 +174,31 @@ fn cors_layer(_server: &Server) -> CorsLayer {
 		.allow_origin(cors::Any)
 		.allow_methods(METHODS)
 		.allow_headers(headers)
-		.max_age(Duration::from_secs(86400))
+		.max_age(Duration::from_hours(24))
+}
+
+/// Methods outside the standard set can never match a route; record them as
+/// `_OTHER`, as the semantic conventions ask, so clients cannot create new
+/// metric attribute values.
+fn bound_method<B>(mut request: http::Request<B>) -> http::Request<B> {
+	const KNOWN: [Method; 9] = [
+		Method::GET,
+		Method::HEAD,
+		Method::POST,
+		Method::PUT,
+		Method::DELETE,
+		Method::CONNECT,
+		Method::OPTIONS,
+		Method::TRACE,
+		Method::PATCH,
+	];
+
+	if !KNOWN.contains(request.method()) {
+		*request.method_mut() =
+			Method::from_bytes(b"_OTHER").expect("_OTHER is a valid method token");
+	}
+
+	request
 }
 
 fn body_limit_layer(server: &Server) -> DefaultBodyLimit {
@@ -212,15 +243,30 @@ fn tracing_span<T>(request: &http::Request<T>) -> tracing::Span {
 	let path = request
 		.extensions()
 		.get::<MatchedPath>()
-		.map_or_else(|| request_path_str(request), truncated_matched_path);
+		.map_or_else(|| request_path_str(request), MatchedPath::as_str);
 
 	tracing::span! {
 		parent: None,
 		debug::INFO_SPAN_LEVEL,
 		"router",
+		ip=tracing::field::Empty,
 		method = %request.method(),
 		%path,
 	}
+}
+
+/// Annotates the tracing span with the client IP
+async fn request_ip(
+	State(services): State<Arc<Services>>,
+	request: extract::Request,
+	next: axum::middleware::Next,
+) -> axum::response::Response {
+	let (mut parts, body) = request.into_parts();
+	if let Ok(ip) = ClientIp::from_request_parts(&mut parts, &services).await {
+		let span = tracing::Span::current();
+		span.record("ip", ip.0.to_string());
+	}
+	next.run(extract::Request::from_parts(parts, body)).await
 }
 
 fn request_path_str<T>(request: &http::Request<T>) -> &str {
@@ -231,8 +277,22 @@ fn request_path_str<T>(request: &http::Request<T>) -> &str {
 		.as_str()
 }
 
-fn truncated_matched_path(path: &MatchedPath) -> &str {
-	path.as_str()
-		.rsplit_once(':')
-		.map_or(path.as_str(), |path| path.0.strip_suffix('/').unwrap_or(path.0))
+#[cfg(test)]
+mod tests {
+	use http::{Method, Request};
+
+	use super::bound_method;
+
+	#[test]
+	fn bound_method_collapses_unknown_methods() {
+		let request = |method: &[u8]| {
+			Request::builder()
+				.method(Method::from_bytes(method).unwrap())
+				.body(())
+				.unwrap()
+		};
+
+		assert_eq!(bound_method(request(b"GET")).method(), Method::GET);
+		assert_eq!(bound_method(request(b"BREW")).method().as_str(), "_OTHER");
+	}
 }

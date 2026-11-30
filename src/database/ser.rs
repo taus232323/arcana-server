@@ -192,13 +192,13 @@ impl<W: Write> ser::Serializer for &mut Serializer<'_, W> {
 		);
 
 		match name {
-			| "Json" => serde_json::to_writer(&mut self.out, value).map_err(Into::into),
+			| "Json" => serde_json::to_writer(&mut *self.out, value).map_err(Into::into),
 			| "Cbor" => {
 				use minicbor::encode::write::Writer;
 				use minicbor_serde::Serializer;
 
 				value
-					.serialize(&mut Serializer::new(&mut Writer::new(&mut self.out)))
+					.serialize(&mut Serializer::new(&mut Writer::new(&mut *self.out)))
 					.map_err(|e| Self::Error::SerdeSer(e.to_string().into()))
 			},
 			| _ => unhandled!("Unrecognized serialization Newtype {name:?}"),
@@ -297,8 +297,8 @@ impl<W: Write> ser::Serializer for &mut Serializer<'_, W> {
 
 	fn serialize_u8(self, v: u8) -> Result<Self::Ok> { self.write(&[v]) }
 
-	fn serialize_bool(self, _v: bool) -> Result<Self::Ok> {
-		unhandled!("serialize bool not implemented")
+	fn serialize_bool(self, v: bool) -> Result<Self::Ok> {
+		if v { self.write(&[0x01]) } else { self.write(&[0x00]) }
 	}
 
 	fn serialize_unit(self) -> Result<Self::Ok> { unhandled!("serialize unit not implemented") }

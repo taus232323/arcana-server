@@ -2,7 +2,7 @@ use std::{mem::size_of, sync::Arc};
 
 use conduwuit::{
 	arrayvec::ArrayVec,
-	matrix::{Event, PduCount},
+	matrix::{PduCount, PduEvent},
 	utils::{
 		ReadyExt,
 		stream::{TryIgnore, WidebandExt},
@@ -11,21 +11,22 @@ use conduwuit::{
 };
 use database::Map;
 use futures::{Stream, StreamExt};
-use ruma::{EventId, RoomId, UserId, api::Direction};
+use ruma::{EventId, RoomId, api::Direction};
 
 use crate::{
 	Dep,
 	rooms::{
 		self,
-		short::{ShortEventId, ShortRoomId},
-		timeline::{PduId, PdusIterItem, RawPduId},
+		short::ShortRoomId,
+		timeline::{PduId, RawPduId},
 	},
 };
 
 pub(super) struct Data {
 	tofrom_relation: Arc<Map>,
-	referencedevents: Arc<Map>,
 	softfailedeventids: Arc<Map>,
+	rejectedeventids: Arc<Map>,
+	referencedevents: Arc<Map>,
 	services: Services,
 }
 
@@ -38,8 +39,9 @@ impl Data {
 		let db = &args.db;
 		Self {
 			tofrom_relation: db["tofrom_relation"].clone(),
-			referencedevents: db["referencedevents"].clone(),
 			softfailedeventids: db["softfailedeventids"].clone(),
+			rejectedeventids: db["rejectedeventids"].clone(),
+			referencedevents: db["referencedevents"].clone(),
 			services: Services {
 				timeline: args.depend::<rooms::timeline::Service>("rooms::timeline"),
 			},
@@ -53,72 +55,95 @@ impl Data {
 		self.tofrom_relation.aput_raw::<BUFSIZE, _, _>(key, []);
 	}
 
-	pub(super) fn get_relations<'a>(
-		&'a self,
-		user_id: &'a UserId,
+	pub(super) fn get_relations(
+		&self,
 		shortroomid: ShortRoomId,
-		target: ShortEventId,
+		target: u64,
 		from: PduCount,
 		dir: Direction,
-	) -> impl Stream<Item = PdusIterItem> + Send + 'a {
-		// Query from exact position then filter excludes it (saturating_inc could skip
-		// events at min/max boundaries)
-		let from_unsigned = from.into_unsigned();
-		let mut current = ArrayVec::<u8, 16>::new();
-		current.extend(target.to_be_bytes());
-		current.extend(from_unsigned.to_be_bytes());
-		let current = current.as_slice();
+	) -> impl Stream<Item = (u64, PduEvent)> + Send + '_ {
+		self.relation_counts(target, from, dir)
+			.wide_filter_map(move |count| self.get_relation_pdu(shortroomid, count))
+	}
+
+	/// The counts of the direct relations of `target`, in the order of `dir`,
+	/// starting after `from`.
+	pub(super) fn relation_counts(
+		&self,
+		target: u64,
+		from: PduCount,
+		dir: Direction,
+	) -> impl Stream<Item = u64> + Send + '_ {
+		let start_count = match from {
+			| PduCount::Normal(count) => count,
+			| PduCount::Backfilled(_) => 0,
+		};
+		let mut start = ArrayVec::<u8, 16>::new();
+		start.extend(target.to_be_bytes());
+		start.extend(start_count.to_be_bytes());
+		let start = start.as_slice();
 		match dir {
-			| Direction::Forward => self.tofrom_relation.raw_keys_from(current).boxed(),
-			| Direction::Backward => self.tofrom_relation.rev_raw_keys_from(current).boxed(),
+			| Direction::Forward => self.tofrom_relation.raw_keys_from(start).boxed(),
+			| Direction::Backward => self.tofrom_relation.rev_raw_keys_from(start).boxed(),
 		}
 		.ignore_err()
 		.ready_take_while(move |key| key.starts_with(&target.to_be_bytes()))
 		.map(|to_from| u64_from_u8(&to_from[8..16]))
-		.map(PduCount::from_unsigned)
-		.ready_filter(move |count| {
-			if from == PduCount::min() || from == PduCount::max() {
-				true
-			} else {
-				let count_unsigned = count.into_unsigned();
-				match dir {
-					| Direction::Forward => count_unsigned > from_unsigned,
-					| Direction::Backward => count_unsigned < from_unsigned,
-				}
-			}
-		})
-		.wide_filter_map(move |shorteventid| async move {
-			let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
-
-			let mut pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await.ok()?;
-
-			pdu.as_mut_pdu().set_unsigned(Some(user_id));
-
-			Some((shorteventid, pdu))
-		})
+		// The scan includes `from` itself, which should be skipped
+		.ready_filter(move |&count| PduCount::Normal(count).is_after(from, dir))
 	}
 
-	#[inline]
-	pub(super) fn mark_as_referenced<'a, I>(&self, room_id: &RoomId, event_ids: I)
-	where
-		I: Iterator<Item = &'a EventId>,
-	{
-		for prev in event_ids {
-			let key = (room_id, prev);
-			self.referencedevents.put_raw(key, []);
-		}
-	}
+	pub(super) async fn get_relation_pdu(
+		&self,
+		shortroomid: ShortRoomId,
+		count: u64,
+	) -> Option<(u64, PduEvent)> {
+		let shorteventid = PduCount::Normal(count);
+		let pdu_id: RawPduId = PduId { shortroomid, shorteventid }.into();
+		let pdu = self.services.timeline.get_pdu_from_id(&pdu_id).await.ok()?;
 
-	pub(super) async fn is_event_referenced(&self, room_id: &RoomId, event_id: &EventId) -> bool {
-		let key = (room_id, event_id);
-		self.referencedevents.qry(&key).await.is_ok()
+		Some((count, pdu))
 	}
 
 	pub(super) fn mark_event_soft_failed(&self, event_id: &EventId) {
 		self.softfailedeventids.insert(event_id, []);
 	}
 
+	pub(super) fn unmark_event_soft_failed(&self, event_id: &EventId) {
+		self.softfailedeventids.remove(event_id);
+	}
+
 	pub(super) async fn is_event_soft_failed(&self, event_id: &EventId) -> bool {
 		self.softfailedeventids.get(event_id).await.is_ok()
+	}
+
+	pub(super) fn mark_event_rejected(&self, event_id: &EventId) {
+		self.rejectedeventids.insert(event_id, []);
+	}
+
+	pub(super) fn unmark_event_rejected(&self, event_id: &EventId) {
+		self.rejectedeventids.remove(event_id);
+	}
+
+	pub(super) async fn is_event_rejected(&self, event_id: &EventId) -> bool {
+		self.rejectedeventids.get(event_id).await.is_ok()
+	}
+
+	/// Removes any soft-fail or rejection markers applied to the target PDU
+	pub(super) fn clear_pdu_markers(&self, event_id: &EventId) {
+		self.unmark_event_rejected(event_id);
+		self.unmark_event_soft_failed(event_id);
+	}
+
+	#[inline]
+	pub(super) fn mark_as_referenced(&self, room_id: &RoomId, event_id: &EventId) {
+		let key = (room_id, event_id);
+		self.referencedevents.put_raw(key, []);
+	}
+
+	#[inline]
+	pub(super) async fn is_event_referenced(&self, room_id: &RoomId, event_id: &EventId) -> bool {
+		let key = (room_id, event_id);
+		self.referencedevents.qry(&key).await.is_ok()
 	}
 }

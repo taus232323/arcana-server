@@ -39,10 +39,6 @@ pub enum ServerCommand {
 		message: Vec<String>,
 	},
 
-	/// Hot-reload the server
-	#[clap(alias = "reload")]
-	ReloadMods,
-
 	#[cfg(unix)]
 	/// Restart the server
 	Restart {

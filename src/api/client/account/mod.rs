@@ -1,36 +1,40 @@
 use axum::{Json, extract::State};
-use axum_client_ip::ClientIp;
 use conduwuit::{
-	Err, Event, Result, err, info,
-	pdu::PduBuilder,
+	Err, Error, Result, err, info,
+	pdu::PartialPdu,
 	utils::{ReadyExt, stream::BroadbandExt},
 };
 use conduwuit_service::Services;
 use futures::{FutureExt, StreamExt};
+use http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use lettre::{Address, message::Mailbox};
 use ruma::{
-	OwnedClientSecret, OwnedRoomId, OwnedSessionId, OwnedUserId, UserId,
-	api::client::{
-		account::{
-			ThirdPartyIdRemovalStatus, change_password, check_registration_token_validity,
-			deactivate, get_username_availability, whoami,
+	OwnedClientSecret, OwnedDeviceId, OwnedRoomId, OwnedSessionId, OwnedUserId, UserId,
+	api::{
+		client::{
+			account::{
+				ThirdPartyIdRemovalStatus, change_password, check_registration_token_validity,
+				deactivate, get_username_availability, whoami,
+			},
+			uiaa::{AuthFlow, AuthType},
 		},
-		uiaa::{AuthFlow, AuthType},
+		error::{ErrorKind, UnknownTokenErrorData},
 	},
-	events::{
-		StateEventType,
-		room::{
-			member::{MembershipState, RoomMemberEventContent},
-			power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent},
-		},
+	assign,
+	events::room::{
+		member::{MembershipState, RoomMemberEventContent},
+		power_levels::RoomPowerLevelsEventContent,
 	},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use service::{mailer::messages, uiaa::Identity};
+use service::{
+	mailer::messages,
+	uiaa::UiaaInitiator,
+	users::{AccessTokenStatus, HashedPassword},
+};
 
-use super::{DEVICE_ID_LENGTH, TOKEN_LENGTH};
-use crate::Ruma;
+use crate::{Ruma, router::ClientIdentity};
 
 pub(crate) mod register;
 pub(crate) mod threepid;
@@ -46,49 +50,23 @@ pub(crate) mod threepid;
 ///
 /// Note: This will not reserve the username, so the username might become
 /// invalid when trying to register
-#[tracing::instrument(skip_all, fields(%client), name = "register_available", level = "info")]
+#[tracing::instrument(skip_all, name = "register_available", level = "info")]
 pub(crate) async fn get_register_available_route(
 	State(services): State<crate::State>,
-	ClientIp(client): ClientIp,
 	body: Ruma<get_username_availability::v3::Request>,
 ) -> Result<get_username_availability::v3::Response> {
-	// Validate user id
-	let user_id =
-		match UserId::parse_with_server_name(&body.username, services.globals.server_name()) {
-			| Ok(user_id) => {
-				if let Err(e) = user_id.validate_strict() {
-					return Err!(Request(InvalidUsername(debug_warn!(
-						"Username {} contains disallowed characters or spaces: {e}",
-						body.username
-					))));
-				}
+	let _ = services
+		.users
+		.determine_registration_user_id(
+			Some(body.username.clone()),
+			None,
+			body.identity
+				.as_ref()
+				.and_then(ClientIdentity::appservice_info),
+		)
+		.await?;
 
-				user_id
-			},
-			| Err(e) => {
-				return Err!(Request(InvalidUsername(debug_warn!(
-					"Username {} is not valid: {e}",
-					body.username
-				))));
-			},
-		};
-
-	// Check if username is creative enough
-	if services.users.exists(&user_id).await {
-		return Err!(Request(UserInUse("User ID is not available.")));
-	}
-
-	if let Some(ref info) = body.appservice_info {
-		if !info.is_user_match(&user_id) {
-			return Err!(Request(Exclusive("Username is not in an appservice namespace.")));
-		}
-	}
-
-	if services.appservice.is_exclusive_user_id(&user_id).await {
-		return Err!(Request(Exclusive("Username is reserved by an appservice.")));
-	}
-
-	Ok(get_username_availability::v3::Response { available: true })
+	Ok(get_username_availability::v3::Response::new(true))
 }
 
 /// # `POST /_matrix/client/r0/account/password`
@@ -108,15 +86,13 @@ pub(crate) async fn get_register_available_route(
 ///   last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[tracing::instrument(skip_all, fields(%client), name = "change_password", level = "info")]
+#[tracing::instrument(skip_all, name = "change_password", level = "info")]
 pub(crate) async fn change_password_route(
 	State(services): State<crate::State>,
-	ClientIp(client): ClientIp,
 	body: Ruma<change_password::v3::Request>,
 ) -> Result<change_password::v3::Response> {
-	let identity = if let Some(ref user_id) = body.sender_user {
-		// A signed-in user is trying to change their password, prompt them for their
-		// existing one
+	let sender_user = if let Some(identity) = body.identity.as_ref() {
+		let sender_user = identity.expect_sender_user()?;
 
 		services
 			.uiaa
@@ -124,25 +100,20 @@ pub(crate) async fn change_password_route(
 				&body.auth,
 				vec![AuthFlow::new(vec![AuthType::Password])],
 				Box::default(),
-				Some(Identity::from_user_id(user_id)),
+				Some(UiaaInitiator::new(sender_user, identity.sender_device())),
 			)
-			.await?
+			.await?;
+
+		sender_user.to_owned()
 	} else {
 		return Err!(Request(Forbidden(
 			"Password reset uses /_matrix/client/v3/account/password/email/*"
 		)));
 	};
 
-	let sender_user = OwnedUserId::parse(format!(
-		"@{}:{}",
-		identity.localpart.expect("localpart should be known"),
-		services.globals.server_name()
-	))
-	.expect("user ID should be valid");
-
 	services
 		.users
-		.set_password(&sender_user, Some(&body.new_password))
+		.set_password(&sender_user, HashedPassword::new(&body.new_password)?)
 		.await?;
 
 	if body.logout_devices {
@@ -150,23 +121,32 @@ pub(crate) async fn change_password_route(
 		services
 			.users
 			.all_device_ids(&sender_user)
-			.ready_filter(|id| *id != body.sender_device())
-			.for_each(|id| services.users.remove_device(&sender_user, id))
+			.ready_filter(|id| {
+				body.identity
+					.as_ref()
+					.and_then(|identity| identity.sender_device())
+					.is_none_or(|sender_device| sender_device != *id)
+			})
+			.for_each(async |id| services.users.remove_device(&sender_user, &id).await)
 			.await;
 
 		// Remove all pushers except the ones associated with this session
 		services
 			.pusher
 			.get_pushkeys(&sender_user)
-			.map(ToOwned::to_owned)
 			.broad_filter_map(async |pushkey| {
 				services
 					.pusher
 					.get_pusher_device(&pushkey)
 					.await
 					.ok()
-					.filter(|pusher_device| pusher_device != body.sender_device())
-					.is_some()
+					.as_ref()
+					.is_some_and(|pusher_device| {
+						body.identity
+							.as_ref()
+							.and_then(|identity| identity.sender_device())
+							.is_none_or(|sender_device| sender_device != *pusher_device)
+					})
 					.then_some(pushkey)
 			})
 			.for_each(async |pushkey| {
@@ -180,11 +160,11 @@ pub(crate) async fn change_password_route(
 	if services.server.config.admin_room_notices {
 		services
 			.admin
-			.notice(&format!("User {} changed their password.", &sender_user))
+			.notice(&format!("User {sender_user} changed their password."))
 			.await;
 	}
 
-	Ok(change_password::v3::Response {})
+	Ok(change_password::v3::Response::new())
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,7 +178,8 @@ pub(crate) struct PasswordResetEmailRequestTokenRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct PasswordResetEmailRequestTokenResponse {
 	pub sid: String,
-	/// Resolved mailbox the code was sent to (so clients can show it after a login was entered).
+	/// Resolved mailbox the code was sent to (so clients can show it after a
+	/// login was entered).
 	pub email: String,
 }
 
@@ -276,9 +257,7 @@ async fn email_for_password_reset(services: &Services, identifier: &str) -> Resu
 		}
 	}
 
-	Err!(Request(ThreepidNotFound(
-		"No account is associated with this login"
-	)))
+	Err!(Request(ThreepidNotFound("No account is associated with this login")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,34 +334,30 @@ pub(crate) async fn reset_password_via_email_route(
 		.get_localpart_for_email(<Address as AsRef<str>>::as_ref(&email))
 		.await
 	else {
-		return Err!(Request(Forbidden(
-			"This account is not associated with a user."
-		)));
+		return Err!(Request(Forbidden("This account is not associated with a user.")));
 	};
 
-	let sender_user = OwnedUserId::parse(format!(
-		"@{localpart}:{}",
-		services.globals.server_name()
-	))
-	.expect("user ID should be valid");
+	let sender_user = UserId::parse_with_server_name(localpart, services.globals.server_name())?;
 
 	services
 		.users
-		.set_password(&sender_user, Some(&body.new_password))
+		.set_password(&sender_user, HashedPassword::new(&body.new_password)?)
 		.await?;
 
 	if body.logout_devices {
 		services
 			.users
 			.all_device_ids(&sender_user)
-			.for_each(|device_id| services.users.remove_device(&sender_user, device_id))
+			.for_each(async |device_id| {
+				services.users.remove_device(&sender_user, &device_id).await;
+			})
 			.await;
 
 		services
 			.pusher
 			.get_pushkeys(&sender_user)
 			.for_each(async |pushkey| {
-				services.pusher.delete_pusher(&sender_user, pushkey).await;
+				services.pusher.delete_pusher(&sender_user, &pushkey).await;
 			})
 			.await;
 	}
@@ -399,27 +374,243 @@ pub(crate) async fn reset_password_via_email_route(
 	Ok(Json(json!({})))
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordChangeEmailRequestTokenRequest {
+	pub client_secret: String,
+	pub send_attempt: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PasswordChangeEmailRequestTokenResponse {
+	pub sid: String,
+	pub email: String,
+}
+
+/// # `POST /_matrix/client/v3/account/password/email/change/requestToken`
+///
+/// Requests an email code for an authenticated password change.
+pub(crate) async fn request_authenticated_password_change_token_via_email_route(
+	State(services): State<crate::State>,
+	headers: HeaderMap,
+	Json(body): Json<PasswordChangeEmailRequestTokenRequest>,
+) -> Result<Json<PasswordChangeEmailRequestTokenResponse>> {
+	let (sender_user, _) = authenticated_user(&services, &headers).await?;
+	let client_secret = body
+		.client_secret
+		.parse::<OwnedClientSecret>()
+		.map_err(|_| err!(Request(InvalidParam("Invalid client_secret"))))?;
+	let email = services
+		.threepid
+		.get_email_for_localpart(sender_user.localpart())
+		.await
+		.ok_or_else(|| {
+			err!(Request(Forbidden("This account does not have an email address.")))
+		})?;
+	let session = services
+		.threepid
+		.send_validation_code_email(
+			Mailbox::new(None, email.clone()),
+			|verification_code| messages::PasswordChange { verification_code },
+			&client_secret,
+			body.send_attempt,
+		)
+		.await?;
+
+	Ok(Json(PasswordChangeEmailRequestTokenResponse {
+		sid: session.to_string(),
+		email: <Address as AsRef<str>>::as_ref(&email).to_owned(),
+	}))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordChangeEmailSubmitTokenRequest {
+	pub client_secret: String,
+	pub sid: String,
+	pub token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PasswordChangeEmailSubmitTokenResponse {
+	pub sid: String,
+}
+
+/// # `POST /_matrix/client/v3/account/password/email/change/submitToken`
+///
+/// Validates the email code for an authenticated password change.
+pub(crate) async fn submit_authenticated_password_change_token_via_email_route(
+	State(services): State<crate::State>,
+	headers: HeaderMap,
+	Json(body): Json<PasswordChangeEmailSubmitTokenRequest>,
+) -> Result<Json<PasswordChangeEmailSubmitTokenResponse>> {
+	let (sender_user, _) = authenticated_user(&services, &headers).await?;
+	let client_secret = body
+		.client_secret
+		.parse::<OwnedClientSecret>()
+		.map_err(|_| err!(Request(InvalidParam("Invalid client_secret"))))?;
+	let sid = body
+		.sid
+		.parse::<OwnedSessionId>()
+		.map_err(|_| err!(Request(InvalidParam("Invalid sid"))))?;
+
+	services
+		.threepid
+		.try_validate_session(&sid, &body.token)
+		.await
+		.map_err(|message| err!(Request(ThreepidAuthFailed("{message}"))))?;
+
+	let session = services
+		.threepid
+		.get_valid_session(&sid, &client_secret)
+		.map_err(|message| err!(Request(ThreepidAuthFailed("{message}"))))?;
+	let account_email = services
+		.threepid
+		.get_email_for_localpart(sender_user.localpart())
+		.await
+		.ok_or_else(|| {
+			err!(Request(Forbidden("This account does not have an email address.")))
+		})?;
+	if session.email != account_email {
+		return Err!(Request(Forbidden("This validation session belongs to another account.")));
+	}
+
+	Ok(Json(PasswordChangeEmailSubmitTokenResponse { sid: body.sid }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordChangeEmailRequest {
+	pub client_secret: String,
+	pub sid: String,
+	#[serde(alias = "password")]
+	pub new_password: String,
+	#[serde(default)]
+	pub logout_devices: bool,
+}
+
+/// # `POST /_matrix/client/v3/account/password/email/change`
+///
+/// Changes the authenticated user's password after email-code validation.
+pub(crate) async fn change_password_via_email_route(
+	State(services): State<crate::State>,
+	headers: HeaderMap,
+	Json(body): Json<PasswordChangeEmailRequest>,
+) -> Result<Json<serde_json::Value>> {
+	let (sender_user, sender_device) = authenticated_user(&services, &headers).await?;
+	let client_secret = body
+		.client_secret
+		.parse::<OwnedClientSecret>()
+		.map_err(|_| err!(Request(InvalidParam("Invalid client_secret"))))?;
+	let sid = body
+		.sid
+		.parse::<OwnedSessionId>()
+		.map_err(|_| err!(Request(InvalidParam("Invalid sid"))))?;
+	let password_hash = HashedPassword::new(&body.new_password)?;
+	let email = services
+		.threepid
+		.consume_valid_session(&sid, &client_secret)
+		.await
+		.map_err(|message| err!(Request(ThreepidAuthFailed("{message}"))))?;
+	let account_email = services
+		.threepid
+		.get_email_for_localpart(sender_user.localpart())
+		.await
+		.ok_or_else(|| {
+			err!(Request(Forbidden("This account does not have an email address.")))
+		})?;
+	if email != account_email {
+		return Err!(Request(Forbidden("This validation session belongs to another account.")));
+	}
+
+	services
+		.users
+		.set_password(&sender_user, password_hash)
+		.await?;
+
+	if body.logout_devices {
+		services
+			.users
+			.all_device_ids(&sender_user)
+			.ready_filter(|id| id != &sender_device)
+			.for_each(async |device_id| {
+				services.users.remove_device(&sender_user, &device_id).await;
+			})
+			.await;
+
+		services
+			.pusher
+			.get_pushkeys(&sender_user)
+			.broad_filter_map(async |pushkey| {
+				services
+					.pusher
+					.get_pusher_device(&pushkey)
+					.await
+					.ok()
+					.as_ref()
+					.is_some_and(|pusher_device| pusher_device != &sender_device)
+					.then_some(pushkey)
+			})
+			.for_each(async |pushkey| {
+				services.pusher.delete_pusher(&sender_user, &pushkey).await;
+			})
+			.await;
+	}
+
+	info!("User {} changed their password with email confirmation.", &sender_user);
+	if services.server.config.admin_room_notices {
+		services
+			.admin
+			.notice(&format!("User {sender_user} changed their password."))
+			.await;
+	}
+
+	Ok(Json(json!({})))
+}
+
+async fn authenticated_user(
+	services: &Services,
+	headers: &HeaderMap,
+) -> Result<(OwnedUserId, OwnedDeviceId)> {
+	let value = headers
+		.get(AUTHORIZATION)
+		.and_then(|value| value.to_str().ok())
+		.ok_or_else(|| err!(Request(MissingToken("Missing access token."))))?;
+	let token = value
+		.strip_prefix("Bearer ")
+		.ok_or_else(|| err!(Request(MissingToken("Missing access token."))))?;
+	let Some((user_id, device_id, status)) = services.users.find_from_token(token).await else {
+		return Err(Error::Request(
+			ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+			"Invalid access token.".into(),
+			StatusCode::UNAUTHORIZED,
+		));
+	};
+	if matches!(status, AccessTokenStatus::Expired) {
+		return Err(Error::Request(
+			ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+			"Invalid access token.".into(),
+			StatusCode::UNAUTHORIZED,
+		));
+	}
+	if services.users.is_locked(&user_id).await? {
+		return Err!(Request(UserLocked("Your account is locked.")));
+	}
+
+	Ok((user_id, device_id))
+}
+
 /// # `GET /_matrix/client/v3/account/whoami`
 ///
 /// Get `user_id` of the sender user.
 ///
 /// Note: Also works for Application Services
 pub(crate) async fn whoami_route(
-	State(services): State<crate::State>,
+	State(_): State<crate::State>,
 	body: Ruma<whoami::v3::Request>,
 ) -> Result<whoami::v3::Response> {
-	let is_guest = services
-		.users
-		.is_deactivated(body.sender_user())
-		.await
-		.map_err(|_| {
-			err!(Request(Forbidden("Application service has not registered this user.")))
-		})? && body.appservice_info.is_none();
-	Ok(whoami::v3::Response {
-		user_id: body.sender_user().to_owned(),
-		device_id: body.sender_device.clone(),
-		is_guest,
-	})
+	Ok(
+		assign!(whoami::v3::Response::new(body.identity.expect_sender_user()?.to_owned(), false), {
+			device_id: body.identity.sender_device().map(ToOwned::to_owned),
+		}),
+	)
 }
 
 /// # `POST /_matrix/client/r0/account/deactivate`
@@ -433,23 +624,31 @@ pub(crate) async fn whoami_route(
 /// - Forgets all to-device events
 /// - Triggers device list updates
 /// - Removes ability to log in again
-#[tracing::instrument(skip_all, fields(%client), name = "deactivate", level = "info")]
+#[tracing::instrument(skip_all, name = "deactivate", level = "info")]
 pub(crate) async fn deactivate_route(
 	State(services): State<crate::State>,
-	ClientIp(client): ClientIp,
 	body: Ruma<deactivate::v3::Request>,
 ) -> Result<deactivate::v3::Response> {
 	// Authentication for this endpoint is technically optional,
 	// but we require the user to be logged in
-	let sender_user = body
-		.sender_user
+	let identity = body
+		.identity
 		.as_ref()
 		.ok_or_else(|| err!(Request(MissingToken("Missing access token."))))?;
+
+	let sender_user = identity.expect_sender_user()?;
+
+	if !services.config.allow_deactivation {
+		return Err!(Request(Forbidden(
+			"You may not deactivate your own account. Contact your server's administrator for \
+			 assistance."
+		)));
+	}
 
 	// Prompt the user to confirm with their password using UIAA
 	let _ = services
 		.uiaa
-		.authenticate_password(&body.auth, Some(Identity::from_user_id(sender_user)))
+		.authenticate_password(&body.auth, sender_user, identity.sender_device(), None)
 		.await?;
 
 	// Remove profile pictures and display name
@@ -474,9 +673,7 @@ pub(crate) async fn deactivate_route(
 			.await;
 	}
 
-	Ok(deactivate::v3::Response {
-		id_server_unbind_result: ThirdPartyIdRemovalStatus::Success,
-	})
+	Ok(deactivate::v3::Response::new(ThirdPartyIdRemovalStatus::Success))
 }
 
 /// # `GET /_matrix/client/v1/register/m.login.registration_token/validity`
@@ -494,14 +691,12 @@ pub(crate) async fn check_registration_token_validity(
 		.await
 		.is_some();
 
-	Ok(check_registration_token_validity::v1::Response { valid })
+	Ok(check_registration_token_validity::v1::Response::new(valid))
 }
 
 /// Runs through all the deactivation steps:
 ///
 /// - Mark as deactivated
-/// - Removing display name
-/// - Removing avatar URL and blurhash
 /// - Removing all profile data
 /// - Leaving all rooms (and forgets all of them)
 pub async fn full_user_deactivate(
@@ -518,80 +713,61 @@ pub async fn full_user_deactivate(
 			.await;
 	}
 
-	services
-		.users
-		.all_profile_keys(user_id)
-		.ready_for_each(|(profile_key, _)| {
-			services.users.set_profile_key(user_id, &profile_key, None);
-		})
-		.await;
+	services.users.clear_profile(user_id).await;
 
 	services
 		.pusher
 		.get_pushkeys(user_id)
 		.for_each(async |pushkey| {
-			services.pusher.delete_pusher(user_id, pushkey).await;
+			services.pusher.delete_pusher(user_id, &pushkey).await;
 		})
 		.await;
 
 	// TODO: Rescind all user invites
 
-	let mut pdu_queue: Vec<(PduBuilder, &OwnedRoomId)> = Vec::new();
+	let mut pdu_queue: Vec<(PartialPdu, &OwnedRoomId)> = Vec::new();
 
 	for room_id in all_joined_rooms {
 		let room_power_levels = services
 			.rooms
 			.state_accessor
-			.room_state_get_content::<RoomPowerLevelsEventContent>(
-				room_id,
-				&StateEventType::RoomPowerLevels,
-				"",
-			)
-			.await
-			.ok();
+			.get_room_power_levels(room_id)
+			.await;
 
 		let user_can_demote_self =
-			room_power_levels
-				.as_ref()
-				.is_some_and(|power_levels_content| {
-					RoomPowerLevels::from(power_levels_content.clone())
-						.user_can_change_user_power_level(user_id, user_id)
-				}) || services
-				.rooms
-				.state_accessor
-				.room_state_get(room_id, &StateEventType::RoomCreate, "")
-				.await
-				.is_ok_and(|event| event.sender() == user_id);
+			room_power_levels.user_can_change_user_power_level(user_id, user_id);
 
-		if user_can_demote_self {
-			let mut power_levels_content = room_power_levels.unwrap_or_default();
+		if user_can_demote_self
+			&& let Ok(mut power_levels_content) =
+				RoomPowerLevelsEventContent::try_from(room_power_levels)
+		{
 			power_levels_content.users.remove(user_id);
-			let pl_evt = PduBuilder::state(String::new(), &power_levels_content);
+			let pl_evt = PartialPdu::state(String::new(), &power_levels_content);
 			pdu_queue.push((pl_evt, room_id));
 		}
 
 		// Leave the room
 		pdu_queue.push((
-			PduBuilder::state(user_id.to_string(), &RoomMemberEventContent {
-				avatar_url: None,
-				blurhash: None,
-				membership: MembershipState::Leave,
-				displayname: None,
-				join_authorized_via_users_server: None,
-				reason: None,
-				is_direct: None,
-				third_party_invite: None,
-				redact_events: None,
-			}),
+			PartialPdu::state(
+				user_id.to_string(),
+				&RoomMemberEventContent::new(MembershipState::Leave),
+			),
 			room_id,
 		));
 
 		// TODO: Redact all messages sent by the user in the room
 	}
 
-	super::update_all_rooms(services, pdu_queue, user_id)
-		.boxed()
-		.await;
+	for (pdu, room_id) in pdu_queue {
+		let state_lock = services.rooms.state.mutex.lock(room_id.as_str()).await;
+
+		let _ = services
+			.rooms
+			.timeline
+			.build_and_append_pdu(pdu, user_id, Some(room_id.as_ref()), &state_lock)
+			.await;
+	}
+
 	for room_id in all_joined_rooms {
 		services.rooms.state_cache.forget(room_id, user_id);
 	}

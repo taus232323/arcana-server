@@ -53,7 +53,7 @@ pub(crate) async fn handle(
 
 	task.await
 		.map_err(unhandled)
-		.and_then(move |result| handle_result(&method, &uri, result))
+		.and_then(|result| handle_result(&method, &uri, result))
 }
 
 #[tracing::instrument(
@@ -66,7 +66,7 @@ pub(crate) async fn handle(
 			.server
 			.metrics
 			.requests_handle_active
-			.fetch_add(1, Ordering::Relaxed),
+			.load(Ordering::Relaxed),
 		handled = %services
 			.server
 			.metrics
@@ -83,7 +83,11 @@ async fn execute(
 	next: axum::middleware::Next,
 	parent: &Span,
 ) -> Response {
-	#[cfg(debug_assertions)]
+	services
+		.server
+		.metrics
+		.requests_handle_active
+		.fetch_add(1, Ordering::Relaxed);
 	conduwuit::defer! {{
 		_ = services.server
 			.metrics
@@ -110,12 +114,10 @@ pub(crate) async fn auth_request(
 	if let Some(label) = auth_request_label(&path) {
 		let max_body_size = services.server.config.max_request_size;
 		let (parts, body) = req.into_parts();
-		let body = to_bytes(body, max_body_size)
-			.await
-			.map_err(|_| {
-				debug_warn!(%method, %path, %label, "failed to read auth request body");
-				StatusCode::BAD_REQUEST
-			})?;
+		let body = to_bytes(body, max_body_size).await.map_err(|_| {
+			debug_warn!(%method, %path, %label, "failed to read auth request body");
+			StatusCode::BAD_REQUEST
+		})?;
 		let body_keys = json_keys(&body);
 
 		info!(%method, %path, %label, ?body_keys, "auth request start");
@@ -151,7 +153,9 @@ fn handle_result(method: &Method, uri: &Uri, result: Response) -> Result<Respons
 	}
 
 	if status == StatusCode::METHOD_NOT_ALLOWED {
-		return Ok(err!(Request(Unrecognized("Method Not Allowed"))).into_response());
+		return Ok(
+			err!(Request(Unrecognized("Method not allowed"), METHOD_NOT_ALLOWED)).into_response()
+		);
 	}
 
 	Ok(result)
@@ -159,19 +163,22 @@ fn handle_result(method: &Method, uri: &Uri, result: Response) -> Result<Respons
 
 fn auth_request_label(path: &str) -> Option<&'static str> {
 	match path {
-		"/_matrix/client/v3/login" => Some("login"),
-		"/_matrix/client/v3/register" => Some("register"),
-		"/_matrix/client/v3/register/email/requestToken" => Some("register_request_token"),
-		"/_matrix/client/v3/register/email/submitToken" => Some("register_submit_token"),
-		"/_matrix/client/v3/account/password/email/requestToken" => {
-			Some("password_reset_request_token")
-		},
-		"/_matrix/client/v3/account/password/email/submitToken" => {
-			Some("password_reset_submit_token")
-		},
-		"/_matrix/client/v3/account/password/email/reset" => Some("password_reset"),
-		"/_matrix/client/v3/account/password" => Some("legacy_password_change"),
-		_ => None,
+		| "/_matrix/client/v3/login" => Some("login"),
+		| "/_matrix/client/v3/register" => Some("register"),
+		| "/_matrix/client/v3/register/email/requestToken" => Some("register_request_token"),
+		| "/_matrix/client/v3/register/email/submitToken" => Some("register_submit_token"),
+		| "/_matrix/client/v3/account/password/email/requestToken" =>
+			Some("password_reset_request_token"),
+		| "/_matrix/client/v3/account/password/email/submitToken" =>
+			Some("password_reset_submit_token"),
+		| "/_matrix/client/v3/account/password/email/reset" => Some("password_reset"),
+		| "/_matrix/client/v3/account/password/email/change/requestToken" =>
+			Some("password_change_request_token"),
+		| "/_matrix/client/v3/account/password/email/change/submitToken" =>
+			Some("password_change_submit_token"),
+		| "/_matrix/client/v3/account/password/email/change" => Some("password_change"),
+		| "/_matrix/client/v3/account/password" => Some("legacy_password_change"),
+		| _ => None,
 	}
 }
 

@@ -1,13 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::State;
-use conduwuit::{Result, Server};
+use conduwuit::{Result, Server, config::experiments::ToggledExperiment};
 use ruma::{
 	RoomVersionId,
-	api::client::discovery::get_capabilities::{
-		self, Capabilities, GetLoginTokenCapability, RoomVersionStability,
-		RoomVersionsCapability, ThirdPartyIdChangesCapability,
+	api::{
+		OAuthClientScope,
+		client::discovery::get_capabilities::{
+			self,
+			v3::{
+				AdminCapability, Capabilities, GetLoginTokenCapability, ProfileFieldsCapability,
+				RoomVersionStability, RoomVersionsCapability, ThirdPartyIdChangesCapability,
+			},
+		},
 	},
+	assign,
 };
 use serde_json::json;
 
@@ -21,40 +28,49 @@ pub(crate) async fn get_capabilities_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_capabilities::v3::Request>,
 ) -> Result<get_capabilities::v3::Response> {
+	let sender_user = body.identity.expect_sender_user()?;
+
 	let available: BTreeMap<RoomVersionId, RoomVersionStability> =
 		Server::available_room_versions().collect();
 
 	let mut capabilities = Capabilities::default();
-	capabilities.room_versions = RoomVersionsCapability {
+	capabilities.room_versions = RoomVersionsCapability::new(
+		services.server.config.default_room_version.clone(),
 		available,
-		default: services.server.config.default_room_version.clone(),
-	};
+	);
 
 	// Only allow 3pid changes if SMTP is configured
-	capabilities.thirdparty_id_changes = ThirdPartyIdChangesCapability {
-		enabled: services.threepid.email_requirement().may_change(),
-	};
+	capabilities.thirdparty_id_changes =
+		ThirdPartyIdChangesCapability::new(services.threepid.email_requirement().may_change());
 
-	capabilities.get_login_token = GetLoginTokenCapability {
-		enabled: services.server.config.login_via_existing_session,
-	};
+	capabilities.get_login_token =
+		GetLoginTokenCapability::new(services.server.config.login_via_existing_session);
 
-	// MSC4133 capability
-	capabilities.set("uk.tcpip.msc4133.profile_fields", json!({"enabled": true}))?;
+	capabilities.forget_forced_upon_leave.enabled =
+		services.server.config.forget_forced_upon_leave;
 
-	capabilities.set(
-		"org.matrix.msc4267.forget_forced_upon_leave",
-		json!({"enabled": services.config.forget_forced_upon_leave}),
-	)?;
+	if services.users.is_admin(sender_user).await {
+		capabilities.account_moderation.lock = true;
+		capabilities.account_moderation.suspend = true;
 
-	if services
-		.users
-		.is_admin(body.sender_user.as_ref().unwrap())
-		.await
-	{
-		// Advertise suspension API
-		capabilities.set("uk.timedout.msc4323", json!({"suspend": true, "lock": false}))?;
+		if services.config.experiments.msc4484.is_enabled() {
+			capabilities.admin = AdminCapability::new(BTreeSet::from_iter([
+				OAuthClientScope::ServerAdministration,
+			]));
+		}
 	}
 
-	Ok(get_capabilities::v3::Response { capabilities })
+	capabilities.profile_fields = Some(
+		assign!(ProfileFieldsCapability::new(true), { disallowed: Some(services.oidc.restricted_profile_fields()) }),
+	);
+
+	capabilities.set(
+		"org.matrix.msc4174.webpush",
+		json!({
+			"enabled": services.config.experiments.msc4174.is_enabled(),
+			"vapid": services.pusher.webpush_vapid_public_key()
+		}),
+	)?;
+
+	Ok(get_capabilities::v3::Response::new(capabilities))
 }

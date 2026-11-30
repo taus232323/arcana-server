@@ -1,0 +1,25 @@
+{% extends "_layout.html.j2" %}
+
+{%- block title -%}
+Confirm your email
+{%- endblock -%}
+
+{%- block content -%}
+<div class="panel narrow">
+    <h1>Confirm your email</h1>
+    <p>
+        Enter the code sent to <em>{{ email }}</em> to finish creating your account.
+        If you do not receive the email, check your spam filter.
+    </p>
+    {% if validation_error %}
+        <small class="error">Invalid or expired code. Return to registration to request a new one.</small>
+    {% endif %}
+    <form method="post" action="validate">
+        <p>
+            <label for="token">Email code</label>
+            <input type="text" id="token" name="token" inputmode="numeric" autocomplete="one-time-code" required>
+        </p>
+        <button type="submit">Continue</button>
+    </form>
+</div>
+{%- endblock -%}

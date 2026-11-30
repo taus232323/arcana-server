@@ -5,8 +5,12 @@ pub mod proxy;
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},
+	hash::Hash,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+	num::NonZero,
+	ops::Deref,
 	path::PathBuf,
+	time::Duration,
 };
 
 use conduwuit_macros::config_example_generator;
@@ -14,13 +18,22 @@ use either::{
 	Either,
 	Either::{Left, Right},
 };
+pub use experiments::Experiments;
 use figment::providers::{Env, Format, Toml};
 pub use figment::{Figment, value::Value as FigmentValue};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use lettre::message::Mailbox;
+use openidconnect::{Audience, ClientId, ClientSecret, Scope};
 use regex::RegexSet;
 use ruma::{
-	OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomVersionId,
-	api::client::discovery::{discover_homeserver::RtcFocusInfo, discover_support::ContactRole},
+	OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId,
+	RoomVersionId, ServerName,
+	api::{
+		client::{discovery::discover_support::ContactRole, rtc::RtcTransport},
+		federation::discovery::OldVerifyKey,
+	},
+	profile::ProfileFieldName,
+	serde::Base64,
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use url::Url;
@@ -32,7 +45,7 @@ use crate::{Result, err, error::Error, utils::sys};
 /// All the config options for continuwuity.
 #[allow(clippy::struct_excessive_bools)]
 #[allow(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[config_example_generator(
 	filename = "conduwuit-example.toml",
 	section = "global",
@@ -57,8 +70,8 @@ use crate::{Result, err, error::Error, utils::sys};
 	ignore = "config_paths catchall"
 )]
 pub struct Config {
-	// Paths to config file(s). Not supposed to be set manually in the config file,
-	// only updated dynamically from the --config option given at runtime.
+	// Paths to config file(s). Not supposed to be set manually in the config
+	// file, only updated dynamically from the --config option given at runtime.
 	pub config_paths: Option<Vec<PathBuf>>,
 
 	/// The server_name is the pretty name of this server. It is used as a
@@ -178,7 +191,7 @@ pub struct Config {
 	/// announcements or major updates. This is not an update check endpoint.
 	///
 	/// default: true
-	#[serde(alias = "allow_check_for_updates", default = "true_fn")]
+	#[serde(default = "true_fn")]
 	pub allow_announcements_check: bool,
 
 	/// Set this to any float value to multiply continuwuity's in-memory LRU
@@ -231,45 +244,155 @@ pub struct Config {
 	#[serde(default = "default_db_write_buffer_capacity_mb")]
 	pub db_write_buffer_capacity_mb: f64,
 
+	/// The maximum number of Persisted Data Units (PDUs) to cache.
+	/// Accepts any 32-bit integer.
+	///
+	/// PDUs are events broadcast from one homeserver to any others that have
+	/// joined the same room (identified by Room ID). They are persisted in
+	/// long-term storage and record the history of messages and state
+	/// for a room.
+	///
+	/// An example of a PDU would be a message or joining a room.
+	///
+	/// Setting this higher might be useful if the server has a large memory
+	/// capacity and is noticeably I/O limited.
+	///
+	/// This defaults to 100,000 + (10,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_pdu_cache_capacity")]
 	pub pdu_cache_capacity: u32,
 
+	/// The maximum number of auth chains to cache.
+	/// Accepts any 32-bit integer.
+	///
+	/// When determining is a user is authorized to send an event,
+	/// the server will first check the cache for an auth chain.
+	/// If the auth chain is not present in the cache,
+	/// The server will read the auth chain from the database
+	/// and add it to the cache.
+	///
+	/// This defaults to 100,000 + (10,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_auth_chain_cache_capacity")]
 	pub auth_chain_cache_capacity: u32,
 
+	/// Determines the cache size for eventid data references.
+	/// Accepts any 32-bit integer.
+	///
+	/// Each matrix event can be referenced in the database via either
+	/// an eventid (string) or a shorteventid (64-bit integer).
+	/// This caps the capacity of cached eventids referenced
+	/// by their shorteventid.
+	///
+	/// This defaults to 100,000 + (50,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_shorteventid_cache_capacity")]
 	pub shorteventid_cache_capacity: u32,
 
+	/// Determines the cache size for eventid data references.
+	/// Accepts any 32-bit integer.
+	///
+	/// Each matrix event can be referenced in the database via either
+	/// an eventid (string) or a shorteventid (64-bit integer).
+	/// This caps the capacity of cached shorteventids referenced
+	/// by their eventid.
+	///
+	/// This defaults to 100,000 + (25,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_eventidshort_cache_capacity")]
 	pub eventidshort_cache_capacity: u32,
 
+	/// Determines the cache size for pdu data references.
+	/// Accepts any 32-bit integer.
+	///
+	/// This caps the capacity of cached pdus referenced
+	/// by their eventid.
+	///
+	/// This defaults to 100,000 + (25,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_eventid_pdu_cache_capacity")]
 	pub eventid_pdu_cache_capacity: u32,
 
+	/// Determines the cache size for state key data references.
+	/// Accepts any 32-bit integer.
+	///
+	/// State keys are used by the server to verify that a token
+	/// from a third-party invite event was actually generated
+	/// by the server where the room resides.
+	///
+	/// These state keys can be referenced in the database via either
+	/// a statekey (string) or a shortstatekey (64-bit integer).
+	/// This caps the capacity of cached statekeys referenced
+	/// by shortstatekeys.
+	///
+	/// This defaults to 100,000 + (10,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_shortstatekey_cache_capacity")]
 	pub shortstatekey_cache_capacity: u32,
 
+	/// Determines the cache size for state key data references.
+	/// Accepts any 32-bit integer.
+	///
+	/// State keys are used by the server to verify that a token
+	/// from a third-party invite event was actually generated
+	/// by the server where the room resides.
+	///
+	/// These state keys can be referenced in the database via either
+	/// a statekey (string) or a shortstatekey (64-bit integer).
+	/// This caps the capacity of cached shortstatekeys referenced
+	/// by statekeys.
+	///
+	/// This defaults to 100,000 + (10,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_statekeyshort_cache_capacity")]
 	pub statekeyshort_cache_capacity: u32,
 
+	/// Determines the cache size for event_data references scoped
+	/// by server_name.
+	/// Accepts any 32-bit integer.
+	///
+	/// Event data can be referenced in the database by server name.
+	/// This is useful if the server needs to clear all events associated
+	/// with a particular federated server, for example.
+	/// This caps the capacity of cached event_data referenced
+	/// by server_name.
+	///
+	/// This defaults to 500,000 + (100,000 * CPU core count)
+	///
 	/// default: varies by system
 	#[serde(default = "default_servernameevent_data_cache_capacity")]
 	pub servernameevent_data_cache_capacity: u32,
 
+	/// Determines the cache size for room states.
+	/// Accepts any 32-bit integer.
+	///
+	/// To ensure data integrity of room events across asynchronous
+	/// requests from federated servers, Matrix tracks the state
+	/// of a room using a statehash and the changes since the
+	/// previous (parent) statehash.
+	/// This caps the capacity of cached room state data.
+	///
+	/// This defaults to 100 * CPU core count.
+	///
 	/// default: varies by system
 	#[serde(default = "default_stateinfo_cache_capacity")]
 	pub stateinfo_cache_capacity: u32,
 
-	/// default: varies by system
-	#[serde(default = "default_roomid_spacehierarchy_cache_capacity")]
-	pub roomid_spacehierarchy_cache_capacity: u32,
+	/// DNS servers to use instead of system defaults. Does NOT accept IP:Port
+	/// pairs, only plain IPs. IPv6 addresses should be without brackets.
+	///
+	/// Uses system configuration (/etc/resolv.conf) if empty.
+	///
+	/// default: []
+	#[serde(default)]
+	pub dns_servers: Vec<String>,
 
 	/// Maximum entries stored in DNS memory-cache. The size of an entry may
 	/// vary so please take care if raising this value excessively. Only
@@ -363,13 +486,77 @@ pub struct Config {
 	#[serde(default = "default_ip_lookup_strategy")]
 	pub ip_lookup_strategy: u8,
 
+	/// DEPRECATED: The preferred source to use for getting the real client IP.
+	///
+	/// Takes any of the following options:
+	///
+	/// "cf_connecting_ip" - `Cf-Connecting-Ip` header
+	/// "cloudfront_viewer_address" - `CloudFront-Viewer-Address` header
+	/// "fly_client_ip" - `Fly-Client-IP` header
+	/// "x_forwarded_for" - rightmost value of the `X-Forwarded-For` header
+	/// "true_client_ip" - `True-Client-Ip` header
+	/// "x_envoy_external_address" - `X-Envoy-External-Address` header
+	/// "x_real_ip" - `X-Real-Ip` header
+	/// "direct" - the directly connected IP address (fallback for other
+	/// options)
+	///
+	/// Only set this if you are certain only your reverse proxy
+	/// will send the expected header. There is no "is the connecting IP allowed
+	/// to set this header" check; if the header selected is present, it is
+	/// used.
+	///
+	/// Ignored if `accepted_ip_sources` is set. `accepted_ip_sources` is
+	/// the preferred alternative.
+	///
+	/// If not set, `direct` is used. Additionally, `direct` is used
+	/// as a fallback if the chosen header is not found.
+	#[serde(default)]
+	pub request_ip_source: Option<String>,
+
+	/// The accepted source(s) for the real client IP.
+	///
+	/// Takes any combination of the following options:
+	///
+	/// "cf_connecting_ip" - `Cf-Connecting-Ip` header
+	/// "cloudfront_viewer_address" - `CloudFront-Viewer-Address` header
+	/// "fly_client_ip" - `Fly-Client-IP` header
+	/// "x_forwarded_for" - rightmost value of the `X-Forwarded-For` header
+	/// "true_client_ip" - `True-Client-Ip` header
+	/// "x_envoy_external_address" - `X-Envoy-External-Address` header
+	/// "x_real_ip" - `X-Real-Ip` header
+	/// "direct" - the directly connected IP address
+	///
+	/// Only set this if you are certain only your reverse proxy
+	/// will send the expected header. There is no "is the connecting IP allowed
+	/// to set this header" check; if the header selected is present, it is
+	/// used.
+	///
+	/// One of the configured sources must be available or the request is
+	/// rejected. If you want a fallback (including `direct`!), you have to
+	/// configure it. Priority is based on configuration order.
+	///
+	/// If not set, `request_ip_source` configuration is used.
+	///
+	/// default: []
+	#[serde(default)]
+	pub accepted_ip_sources: Vec<String>,
+
 	/// Max request size for file uploads in bytes. Defaults to 20MB.
+	/// Also limits incoming federated media.
 	///
 	/// default: 20971520
 	#[serde(default = "default_max_request_size")]
 	pub max_request_size: usize,
 
-	/// default: 192
+	/// Maximum number of prev_events the server will request from
+	/// other servers.
+	///
+	/// When requesting room events from another server, this server will
+	/// specify a maximum prev_events for the other server to return in its
+	/// response. This can be used for things like backfilling room data and
+	/// getting missing events.
+	///
+	/// default: 1024
 	#[serde(default = "default_max_fetch_prev_events")]
 	pub max_fetch_prev_events: u16,
 
@@ -383,6 +570,12 @@ pub struct Config {
 	/// default: 150
 	#[serde(default = "default_max_concurrent_inbound_transactions")]
 	pub max_concurrent_inbound_transactions: usize,
+
+	/// Maximum number of federation PDUs queued while completing a remote join.
+	///
+	/// default: 50
+	#[serde(default = "default_remote_join_pdu_queue_capacity")]
+	pub remote_join_pdu_queue_capacity: usize,
 
 	/// Maximum age (in seconds) for cached federation transaction responses.
 	/// Entries older than this will be removed during cleanup.
@@ -470,20 +663,18 @@ pub struct Config {
 	#[serde(default = "default_federation_timeout")]
 	pub federation_timeout: u64,
 
-	/// MSC4284 Policy server request timeout (seconds). Generally policy
+	/// Policy server request timeout (seconds). Generally policy
 	/// servers should respond near instantly, however may slow down under
 	/// load. If a policy server doesn't respond in a short amount of time, the
 	/// room it is configured in may become unusable if this limit is set too
-	/// high. 10 seconds is a good default, however dropping this to 3-5 seconds
-	/// can be acceptable.
+	/// high. 30 seconds is a good default, however lower values may be
+	/// acceptable if temporary send failures are an okay trade-off.
 	///
-	/// Please be aware that policy requests are *NOT* currently re-tried, so if
-	/// a spam check request fails, the event will be assumed to be not spam,
-	/// which in some cases may result in spam being sent to or received from
-	/// the room that would typically be prevented.
 	///
 	/// About policy servers: https://matrix.org/blog/2025/04/introducing-policy-servers/
-	/// default: 10
+	/// (Stabilized in Matrix v1.18)
+	///
+	/// default: 30
 	#[serde(default = "default_policy_server_request_timeout")]
 	pub policy_server_request_timeout: u64,
 
@@ -513,9 +704,30 @@ pub struct Config {
 	#[serde(default = "default_sender_idle_timeout")]
 	pub sender_idle_timeout: u64,
 
-	/// Federation sender transaction retry backoff limit (seconds).
+	/// Federation sender retry backoff base (seconds).
 	///
-	/// default: 86400
+	/// This period will be doubled for each failed federation request until
+	/// either the remote server becomes healthy, or the value is clamped to
+	/// `sender_retry_backoff_limit`.
+	///
+	/// default: 10
+	#[serde(default = "default_sender_retry_backoff_base")]
+	pub sender_retry_backoff_base: u64,
+
+	/// Federation sender retry backoff limit (seconds).
+	///
+	/// Defaults to one week. Requests will never stop being retried if their
+	/// backoff period exceeds this value, however the maximum amount of time
+	/// between each request will instead be clamped at this value.
+	///
+	/// The backoff period is reset if a successful request is made, or
+	/// continuwuity receives a request from the server that is being backed off
+	/// from.
+	///
+	/// It is not recommended to lower this value below 48 hours or above
+	/// 1 year.
+	///
+	/// default: 604800
 	#[serde(default = "default_sender_retry_backoff_limit")]
 	pub sender_retry_backoff_limit: u64,
 
@@ -580,6 +792,14 @@ pub struct Config {
 	#[serde(default = "default_sender_shutdown_timeout")]
 	pub sender_shutdown_timeout: u64,
 
+	/// Maximum number of requests per minute that unauthenticated clients
+	/// may make to ratelimited client-server API routes. This ratelimit is
+	/// global across all endpoints for each IP.
+	///
+	/// default: 30
+	#[serde(default = "default_unauthenticated_request_ratelimit")]
+	pub unauthenticated_request_ratelimit: PerMinuteRatelimiter<IpAddr>,
+
 	/// Enables registration. If set to false, no users can register on this
 	/// server.
 	///
@@ -610,6 +830,9 @@ pub struct Config {
 
 	/// Enabling this setting opens registration to anyone without restrictions.
 	/// This makes your server vulnerable to abuse
+	///
+	/// Only works if continuwuity was compiled from source with the
+	/// "openreg" compile-time feature.
 	#[serde(default)]
 	pub yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse: bool,
 
@@ -651,19 +874,25 @@ pub struct Config {
 	/// even if `recaptcha_site_key` is set.
 	pub recaptcha_private_site_key: Option<String>,
 
-	/// Policy documents, such as terms and conditions or a privacy policy,
-	/// which users must agree to when registering an account.
-	///
-	/// Example:
-	/// ```ignore
-	/// [global.registration_terms.privacy_policy]
-	/// en = { name = "Privacy Policy", url = "https://homeserver.example/en/privacy_policy.html" }
-	/// es = { name = "Política de Privacidad", url = "https://homeserver.example/es/privacy_policy.html" }
-	/// ```
-	///
-	/// default: {}
+	/// display: nested
 	#[serde(default)]
-	pub registration_terms: HashMap<String, HashMap<String, TermsDocument>>,
+	pub registration_terms: RegistrationTerms,
+
+	/// display: nested
+	#[serde(default)]
+	pub oauth: OauthConfig,
+
+	/// Controls whether users are allowed to deactivate their own accounts
+	/// through the account management panel or their Matrix clients. Server
+	/// admins can always deactivate users using the relevant admin commands.
+	///
+	/// Note that, in some jurisdictions, you may be legally required to honor
+	/// users who request to deactivate their accounts if you set this option
+	/// to `false`.
+	///
+	/// default: true
+	#[serde(default = "true_fn")]
+	pub allow_deactivation: bool,
 
 	/// Controls whether encrypted rooms and events are allowed.
 	#[serde(default = "true_fn")]
@@ -687,11 +916,16 @@ pub struct Config {
 	#[serde(default)]
 	pub forget_forced_upon_leave: bool,
 
-	/// Set this to true to require authentication on the normally
-	/// unauthenticated profile retrieval endpoints (GET)
-	/// "/_matrix/client/v3/profile/{userId}".
+	/// Set this to true to require authentication when looking up user profiles
+	/// through this server.
 	///
-	/// This can prevent profile scraping.
+	/// By default this is false, allowing tools such as matrix.to to access
+	/// profiles of users on this server and on other servers.
+	/// Setting this to true will block those tools, and may block automated
+	/// crawlers from scraping users' profiles, although it will not block
+	/// other homeservers from accessing users' profiles.
+	///
+	/// default: false
 	#[serde(default)]
 	pub require_auth_for_profile_requests: bool,
 
@@ -706,6 +940,21 @@ pub struct Config {
 	#[serde(default)]
 	pub allow_unrestricted_user_directory_search: bool,
 
+	/// Set this to true to require authentication to create a rendezvous
+	/// session. Rendezvous sessions are used for QR code login.
+	///
+	/// For QR code login, the device that shows the QR code is the one that
+	/// creates the rendezvous session. Therefore, this must be false to let
+	/// a logged-out device show a QR code.
+	///
+	/// By default this is false to allow logged-out desktop devices (which may
+	/// not have a camera) to show a QR code. Setting this to true will
+	/// require logged-out devices to scan the QR code instead.
+	///
+	/// default: false
+	#[serde(default)]
+	pub require_auth_for_rendezvous: bool,
+
 	/// Set this to true to allow your server's public room directory to be
 	/// federated. Set this to false to protect against /publicRooms spiders,
 	/// but will forbid external users from viewing your server's public room
@@ -713,18 +962,6 @@ pub struct Config {
 	/// is inherently false.
 	#[serde(default)]
 	pub allow_public_room_directory_over_federation: bool,
-
-	/// Allow guests/unauthenticated users to access TURN credentials.
-	///
-	/// This is the equivalent of Synapse's `turn_allow_guests` config option.
-	/// This allows any unauthenticated user to call the endpoint
-	/// `/_matrix/client/v3/voip/turnServer`.
-	///
-	/// It is unlikely you need to enable this as all major clients support
-	/// authentication for this endpoint and prevents misuse of your TURN server
-	/// from potential bots.
-	#[serde(default)]
-	pub turn_allow_guests: bool,
 
 	/// Set this to true to lock down your server's public room directory and
 	/// only allow admins to publish rooms to the room directory. Unpublishing
@@ -778,6 +1015,38 @@ pub struct Config {
 	#[serde(default = "default_default_room_version")]
 	pub default_room_version: RoomVersionId,
 
+	/// A default allow value for the Access Control List when creating a room.
+	///
+	/// If a list is provided, new rooms will be created with
+	/// a m.room.server_acl event. Only servers which match one of the patterns
+	/// in the list will be permitted to participate in the room.
+	///
+	/// ACLs in existing rooms will not be updated automatically. This is not
+	/// a substitute for moderation bots.
+	pub default_room_acl_allow: Option<Vec<String>>,
+
+	/// A default deny value for the Access Control List when creating a room.
+	///
+	/// If a list is provided, new rooms will be created with
+	/// a m.room.server_acl event. Servers which match one of the patterns
+	/// in the list will be NOT permitted to participate in the room.
+	///
+	/// This config cannot be used if the default_room_acl_allow config is used.
+	///
+	/// ACLs in existing rooms will not be updated automatically. This is not
+	/// a substitute for moderation bots.
+	pub default_room_acl_deny: Option<Vec<String>>,
+
+	/// The number of forward extremities to tolerate in a room before
+	/// attempting to manually squash them with a "dummy event". Setting this
+	/// above 20 will hinder its efficacy, and setting it below 5 will cause
+	/// more dummy events to be sent than necessary (which increases federation
+	/// traffic).
+	///
+	/// default: 10
+	#[serde(default = "default_extremity_threshold")]
+	pub dummy_event_threshold: u8,
+
 	/// display: nested
 	#[serde(default)]
 	pub well_known: WellKnownConfig,
@@ -797,7 +1066,7 @@ pub struct Config {
 	/// Jaeger) that supports the OpenTelemetry Protocol.
 	///
 	/// Configure your OTLP endpoint using the OTEL_EXPORTER_OTLP_ENDPOINT
-	/// environment variable (defaults to http://localhost:4318).
+	/// environment variable, or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (defaults to http://localhost:4318), and OTEL_EXPORTER_OTLP_PROTOCOL for the protocol.
 	#[serde(default, alias = "allow_jaeger")]
 	pub allow_otlp: bool,
 
@@ -808,12 +1077,30 @@ pub struct Config {
 	#[serde(default = "default_otlp_filter", alias = "jaeger_filter")]
 	pub otlp_filter: String,
 
-	/// Protocol to use for OTLP tracing export. Options are "http" or "grpc".
-	/// The HTTP protocol uses port 4318 by default, while gRPC uses port 4317.
+	/// Enable OpenTelemetry OTLP metrics export. Configure your OTLP endpoint
+	/// and protocol using standard OpenTelemetry environment variables
+	/// (such as OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_PROTOCOL and
+	/// OTEL_EXPORTER_OTLP_METRICS_PROTOCOL).
 	///
-	/// default: "http"
-	#[serde(default = "default_otlp_protocol")]
-	pub otlp_protocol: String,
+	/// The export interval can be changed with the
+	/// OTEL_METRIC_EXPORT_INTERVAL environment variable (milliseconds,
+	/// defaults to 60000).
+	#[serde(default)]
+	pub allow_otlp_metrics: bool,
+
+	/// Enable the Prometheus metrics endpoint at `/_continuwuity/metrics`.
+	///
+	/// The endpoint is served on the same listener as the rest of the server.
+	/// Set `prometheus_metrics_token` or restrict access at your reverse proxy
+	/// to avoid exposing it publicly.
+	#[serde(default)]
+	pub allow_prometheus_metrics: bool,
+
+	/// Bearer token required to scrape the Prometheus metrics endpoint. When
+	/// set, requests must include an `Authorization: Bearer <token>` header.
+	///
+	/// display: sensitive
+	pub prometheus_metrics_token: Option<String>,
 
 	/// If the 'perf_measurements' compile-time feature is enabled, enables
 	/// collecting folded stack trace profile of tracing spans using
@@ -822,13 +1109,23 @@ pub struct Config {
 	///
 	/// [1]: https://github.com/jonhoo/inferno
 	/// [2]: www.speedscope.app
+	///
+	/// default: false
 	#[serde(default)]
 	pub tracing_flame: bool,
 
+	/// Which log level tracing_flame will trace.
+	///
+	/// See "tracing_flame" for more details.
+	///
 	/// default: "info"
 	#[serde(default = "default_tracing_flame_filter")]
 	pub tracing_flame_filter: String,
 
+	/// The output path for tracing_flame data.
+	///
+	/// See "tracing_flame" for more details.
+	///
 	/// default: "./tracing.folded"
 	#[serde(default = "default_tracing_flame_output_path")]
 	pub tracing_flame_output_path: String,
@@ -868,52 +1165,89 @@ pub struct Config {
 	pub proxy: ProxyConfig,
 
 	/// Servers listed here will be used to gather public keys of other servers
-	/// (notary trusted key servers).
+	/// (trusted key notary servers), as well as serve as trusted servers for
+	/// other operations like backfill and event fetching.
 	///
-	/// Currently, continuwuity doesn't support inbound batched key requests, so
-	/// this list should only contain other Synapse servers.
+	/// example: ["continuwuity.org", "matrix.org"]
 	///
-	/// example: ["matrix.org", "tchncs.de"]
+	/// It is possible to restrict which signing keys trusted servers are
+	/// allowed to sign responses with. Without configuring this, all responses
+	/// from trusted servers will be implicitly trusted, which is fine for most
+	/// users. Strict verification is only necessary if TLS interception is part
+	/// of your threat model. Even without strict verification, signatures from
+	/// the originating server must be valid, regardless of whether the trusted
+	/// server's is valid or not.
 	///
-	/// default: ["matrix.org"]
+	/// To enable strict validation, you need to pass a TOML table containing
+	/// the trusted server name, and any public keys (not key IDs!) that you
+	/// expect to sign responses. You can fetch the current public keys a remote
+	/// server uses with `!admin federation get-signing-keys <server name>`.
+	/// Only add public keys that aren't expired, and make sure to remove any
+	/// that expire at a later date!
+	///
+	/// Example:
+	/// ```ignore
+	/// trusted_servers = [{server_name = "starstruck.systems", verify_keys=["Z+WZUaLLgkclXn1iQVzYIiJMjMEyltxg5LG8Dndu34A"]}]
+	/// ```
+	///
+	/// You can also mix-and-match strict verification and lax verification
+	/// trusted servers:
+	///
+	/// ```ignore
+	/// trusted_servers = [
+	/// 	{server_name = "starstruck.systems", verify_keys=["Z+WZUaLLgkclXn1iQVzYIiJMjMEyltxg5LG8Dndu34A"]},
+	/// 	"matrix.org"
+	/// ]
+	/// ```
+	///
+	/// Trusted servers are queried in parallel, so order does not matter. You
+	/// should not have more than five entries. You can set this value to an
+	/// empty list (`[]`) to operate without trusted server assistance, but this
+	/// is discouraged for performance and reliability reasons.
+	///
+	/// default: ["continuwuity.org", "continuwuity.rocks", "matrix.org"]
 	#[serde(default = "default_trusted_servers")]
-	pub trusted_servers: Vec<OwnedServerName>,
+	pub trusted_servers: Vec<TrustedServer>,
 
-	/// Whether to query the servers listed in trusted_servers first or query
-	/// the origin server first. For best security, querying the origin server
-	/// first is advised to minimize the exposure to a compromised trusted
-	/// server. For maximum federation/join performance this can be set to true,
-	/// however other options exist to query trusted servers first under
-	/// specific high-load circumstances and should be evaluated before setting
-	/// this to true.
+	/// Whether to prioritise trusted server lookups over origin server lookups.
+	///
+	/// By default, both notaries and origin servers are queried in parallel,
+	/// and handled on a first-come-first-serve basis, meaning the server always
+	/// uses the fastest response(s).
+	///
+	/// If you wish to prioritise handling responses from trusted servers
+	/// *before* handling responses from origin servers, set this to true.
 	#[serde(default)]
 	pub query_trusted_key_servers_first: bool,
 
-	/// Whether to query the servers listed in trusted_servers first
-	/// specifically on room joins. This option limits the exposure to a
-	/// compromised trusted server to room joins only. The join operation
-	/// requires gathering keys from many origin servers which can cause
-	/// significant delays. Therefor this defaults to true to mitigate
-	/// unexpected delays out-of-the-box. The security-paranoid or those willing
-	/// to tolerate delays are advised to set this to false. Note that setting
-	/// query_trusted_key_servers_first to true causes this option to be
-	/// ignored.
-	#[serde(default = "true_fn")]
-	pub query_trusted_key_servers_first_on_join: bool,
-
-	/// Only query trusted servers for keys and never the origin server. This is
-	/// intended for clusters or custom deployments using their trusted_servers
-	/// as forwarding-agents to cache and deduplicate requests. Notary servers
-	/// do not act as forwarding-agents by default, therefor do not enable this
-	/// unless you know exactly what you are doing.
-	#[serde(default)]
-	pub only_query_trusted_key_servers: bool,
-
-	/// Maximum number of keys to request in each trusted server batch query.
+	/// Any old signing keys that were used to sign events using this server
+	/// name.
 	///
-	/// default: 1024
-	#[serde(default = "default_trusted_server_batch_size")]
-	pub trusted_server_batch_size: usize,
+	/// You do not need to populate this unless you previously used a different
+	/// server software with the same server_name configured, and then have
+	/// migrated to continuwuity.
+	///
+	/// The expiry timestamp should be as exact as you can get it, as making it
+	/// too old may inadvertently invalidate historical events sent by your
+	/// server, and potentially make it impossible for you to use some rooms as
+	/// a result. If your key was compromised, and you set the expiry timestamp
+	/// too late, some forged events may continue to be allowed.
+	///
+	/// If not configured, continuwuity will discover its own historical keys
+	/// through trusted servers. For improved security, you can set this to an
+	/// empty map ({}) to disable this behaviour, if you know you have no old
+	/// signing keys.
+	///
+	/// Example:
+	/// {"ed25519:1"={expired_ts=1790506890859,key="d29vZndvb2Z3b29md29vZg"}}
+	///
+	/// The map key should be the key ID, expired_ts should be unix
+	/// milliseconds, and the actual key value should be the unpadded base64
+	/// representation of the public key component of the expired signing key.
+	///
+	/// default:
+	#[serde(default)]
+	pub old_verify_keys: Option<BTreeMap<OwnedServerSigningKeyId, OldVerifyKey>>,
 
 	/// Max log level for continuwuity. Allows debug, info, warn, or error.
 	///
@@ -1090,6 +1424,9 @@ pub struct Config {
 	#[serde(default = "default_rocksdb_log_level")]
 	pub rocksdb_log_level: String,
 
+	/// Whether to output RocksDB errors to stderr.
+	///
+	/// default: false
 	#[serde(default)]
 	pub rocksdb_log_stderr: bool,
 
@@ -1362,6 +1699,12 @@ pub struct Config {
 	/// display: sensitive
 	pub emergency_password: Option<String>,
 
+	/// Suffix stripped from the end of a pusher URL before appending
+	/// "/_matrix/push/v1/notify". Only change this if your pushers register
+	/// URLs ending in a different path.
+	///
+	/// For more information on Push Gateways: https://spec.matrix.org/latest/push-gateway-api/
+	///
 	/// default: "/_matrix/push/v1/notify"
 	#[serde(default = "default_notification_push_path")]
 	pub notification_push_path: String,
@@ -1508,39 +1851,6 @@ pub struct Config {
 	#[serde(default)]
 	pub brotli_compression: bool,
 
-	/// Set to true to allow user type "guest" registrations. Some clients like
-	/// Element attempt to register guest users automatically.
-	#[serde(default)]
-	pub allow_guest_registration: bool,
-
-	/// Set to true to log guest registrations in the admin room. Note that
-	/// these may be noisy or unnecessary if you're a public homeserver.
-	#[serde(default)]
-	pub log_guest_registrations: bool,
-
-	/// Set to true to allow guest registrations/users to auto join any rooms
-	/// specified in `auto_join_rooms`.
-	#[serde(default)]
-	pub allow_guests_auto_join_rooms: bool,
-
-	/// Enable the legacy unauthenticated Matrix media repository endpoints.
-	/// These endpoints consist of:
-	/// - /_matrix/media/*/config
-	/// - /_matrix/media/*/upload
-	/// - /_matrix/media/*/preview_url
-	/// - /_matrix/media/*/download/*
-	/// - /_matrix/media/*/thumbnail/*
-	///
-	/// The authenticated equivalent endpoints are always enabled.
-	///
-	/// Defaults to true for now, but this is highly subject to change, likely
-	/// in the next release.
-	#[serde(default = "true_fn")]
-	pub allow_legacy_media: bool,
-
-	#[serde(default = "true_fn")]
-	pub freeze_legacy_media: bool,
-
 	/// Check consistency of the media directory at startup:
 	/// 1. When `media_compat_file_link` is enabled, this check will upgrade
 	///    media when switching back and forth between Conduit and conduwuit.
@@ -1670,6 +1980,11 @@ pub struct Config {
 	#[serde(default)]
 	pub send_messages_from_ignored_users_to_client: bool,
 
+	/// Send "org.matrix.dummy_event" events to the client. This is a debugging
+	/// option.
+	#[serde(default)]
+	pub send_dummy_events_to_clients: bool,
+
 	/// Vector list of IPv4 and IPv6 CIDR ranges / subnets *in quotes* that you
 	/// do not want continuwuity to send outbound requests to. Defaults to
 	/// RFC1918, unroutable, loopback, multicast, and testnet addresses for
@@ -1788,7 +2103,7 @@ pub struct Config {
 
 	/// User agent that is used specifically when fetching url previews.
 	///
-	/// default: "continuwuity/<version> (bot; +https://continuwuity.org)"
+	/// default: "continuwuity/<version> (embedbot; facebookexternalhit/1.1; +https://continuwuity.org)"
 	pub url_preview_user_agent: Option<String>,
 
 	/// Determines whether audio and video files will be downloaded for URL
@@ -1853,19 +2168,6 @@ pub struct Config {
 	/// Admins are always allowed to send and receive all room invites.
 	#[serde(default)]
 	pub block_non_admin_invites: bool,
-
-	/// Enable or disable making requests to MSC4284 Policy Servers.
-	/// It is recommended you keep this enabled unless you experience frequent
-	/// connectivity issues, such as in a restricted networking environment.
-	#[serde(default = "true_fn")]
-	pub enable_msc4284_policy_servers: bool,
-
-	/// Enable running locally generated events through configured MSC4284
-	/// policy servers. You may wish to disable this if your server is
-	/// single-user for a slight speed benefit in some rooms, but otherwise
-	/// should leave it enabled.
-	#[serde(default = "true_fn")]
-	pub policy_server_check_own_events: bool,
 
 	/// Allow admins to enter commands in rooms other than "#admins" (admin
 	/// room) by prefixing your message with "\!admin" or "\\!admin" followed up
@@ -2005,6 +2307,20 @@ pub struct Config {
 	#[serde(default)]
 	pub tokio_console: bool,
 
+	/// A list of flags that modify startup behavior.
+	/// Accepts an array of strings.
+	///
+	/// During startup, the program will check for the presence of certain
+	/// strings in this array. Matching values will modify how the program runs
+	/// those startup tasks.
+	///
+	/// If this variable is empty or contains no matches, the server will start
+	/// normally.
+	///
+	/// Currently this only checks for "smoke" which enables "Smoketest mode."
+	/// This mode exits the program after running startup tasks.
+	///
+	/// default: false
 	#[serde(default)]
 	pub test: BTreeSet<String>,
 
@@ -2152,23 +2468,21 @@ pub struct Config {
 	#[serde(default)]
 	pub allow_web_indexing: bool,
 
-	/// display: nested
-	#[serde(default)]
-	pub ldap: LdapConfig,
-
 	/// Configuration for antispam support
 	/// display: nested
 	#[serde(default)]
 	pub antispam: Option<Antispam>,
 
-	/// display: nested
-	#[serde(default)]
-	pub blurhashing: BlurhashConfig,
-
 	/// Configuration for MatrixRTC (MSC4143) transport discovery.
 	/// display: nested
 	#[serde(default)]
 	pub matrix_rtc: MatrixRtcConfig,
+
+	/// Configuration for unstable features.
+	///
+	/// display: nested
+	#[serde(default)]
+	pub experiments: Experiments,
 
 	#[serde(flatten)]
 	#[allow(clippy::zero_sized_map_values)]
@@ -2229,6 +2543,10 @@ pub struct WellKnownConfig {
 	/// Will be included alongside any contact information
 	pub support_page: Option<Url>,
 
+	/// The ed25519 public key for the policy server available at this server's
+	/// name. Must be unpadded base64.
+	pub policy_server_public_key: Option<Base64<ruma::serde::base64::Standard>>,
+
 	/// Role string for server support contacts, to be served as part of the
 	/// MSC1929 server support endpoint at /.well-known/matrix/support.
 	///
@@ -2251,43 +2569,6 @@ pub struct WellKnownConfig {
 	/// PGP key URI for server support contacts, to be served as part of the
 	/// MSC1929 server support endpoint.
 	pub support_pgp_key: Option<String>,
-
-	/// **DEPRECATED**: Use `[global.matrix_rtc].foci` instead.
-	///
-	/// A list of MatrixRTC foci URLs which will be served as part of the
-	/// MSC4143 client endpoint at /.well-known/matrix/client.
-	///
-	/// This option is deprecated and will be removed in a future release.
-	/// Please migrate to the new `[global.matrix_rtc]` config section.
-	///
-	/// default: []
-	#[serde(default)]
-	pub rtc_focus_server_urls: Vec<RtcFocusInfo>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Default)]
-#[allow(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
-#[config_example_generator(filename = "conduwuit-example.toml", section = "global.blurhashing")]
-pub struct BlurhashConfig {
-	/// blurhashing x component, 4 is recommended by https://blurha.sh/
-	///
-	/// default: 4
-	#[serde(default = "default_blurhash_x_component")]
-	pub components_x: u32,
-	/// blurhashing y component, 3 is recommended by https://blurha.sh/
-	///
-	/// default: 3
-	#[serde(default = "default_blurhash_y_component")]
-	pub components_y: u32,
-	/// Max raw size that the server will blurhash, this is the size of the
-	/// image after converting it to raw data, it should be higher than the
-	/// upload limit but not too high. The higher it is the higher the
-	/// potential load will be for clients requesting blurhashes. The default
-	/// is 33.55MB. Setting it to 0 disables blurhashing.
-	///
-	/// default: 33554432
-	#[serde(default = "default_blurhash_max_raw_size")]
-	pub blurhash_max_raw_size: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -2308,143 +2589,7 @@ pub struct MatrixRtcConfig {
 	///
 	/// default: []
 	#[serde(default)]
-	pub foci: Vec<RtcFocusInfo>,
-}
-
-impl MatrixRtcConfig {
-	/// Returns the effective foci, falling back to the deprecated
-	/// `rtc_focus_server_urls` if the new config is empty.
-	#[must_use]
-	pub fn effective_foci<'a>(
-		&'a self,
-		deprecated_foci: &'a [RtcFocusInfo],
-	) -> &'a [RtcFocusInfo] {
-		if !self.foci.is_empty() {
-			&self.foci
-		} else {
-			deprecated_foci
-		}
-	}
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[config_example_generator(filename = "conduwuit-example.toml", section = "global.ldap")]
-pub struct LdapConfig {
-	/// Whether to enable LDAP login.
-	///
-	/// example: "true"
-	#[serde(default)]
-	pub enable: bool,
-
-	/// Whether to force LDAP authentication or authorize classical password
-	/// login.
-	///
-	/// example: "true"
-	#[serde(default)]
-	pub ldap_only: bool,
-
-	/// URI of the LDAP server.
-	///
-	/// example: "ldap://ldap.example.com:389"
-	///
-	/// default: ""
-	#[serde(default)]
-	pub uri: Option<Url>,
-
-	/// StartTLS for LDAP connections.
-	///
-	/// default: false
-	#[serde(default)]
-	pub use_starttls: bool,
-
-	/// Skip TLS certificate verification, possibly dangerous.
-	///
-	/// default: false
-	#[serde(default)]
-	pub disable_tls_verification: bool,
-
-	/// Root of the searches.
-	///
-	/// example: "ou=users,dc=example,dc=org"
-	///
-	/// default: ""
-	#[serde(default)]
-	pub base_dn: String,
-
-	/// Bind DN if anonymous search is not enabled.
-	///
-	/// You can use the variable `{username}` that will be replaced by the
-	/// entered username. In such case, the password used to bind will be the
-	/// one provided for the login and not the one given by
-	/// `bind_password_file`. Beware: automatically granting admin rights will
-	/// not work if you use this direct bind instead of a LDAP search.
-	///
-	/// example: "cn=ldap-reader,dc=example,dc=org" or
-	/// "cn={username},ou=users,dc=example,dc=org"
-	///
-	/// default: ""
-	#[serde(default)]
-	pub bind_dn: Option<String>,
-
-	/// Path to a file on the system that contains the password for the
-	/// `bind_dn`.
-	///
-	/// The server must be able to access the file, and it must not be empty.
-	///
-	/// default: ""
-	#[serde(default)]
-	pub bind_password_file: Option<PathBuf>,
-
-	/// Search filter to limit user searches.
-	///
-	/// You can use the variable `{username}` that will be replaced by the
-	/// entered username for more complex filters.
-	///
-	/// example: "(&(objectClass=person)(memberOf=matrix))"
-	///
-	/// default: "(objectClass=*)"
-	#[serde(default = "default_ldap_search_filter")]
-	pub filter: String,
-
-	/// Attribute to use to uniquely identify the user.
-	///
-	/// example: "uid" or "cn"
-	///
-	/// default: "uid"
-	#[serde(default = "default_ldap_uid_attribute")]
-	pub uid_attribute: String,
-
-	/// Attribute containing the display name of the user.
-	///
-	/// example: "givenName" or "sn"
-	///
-	/// default: "givenName"
-	#[serde(default = "default_ldap_name_attribute")]
-	pub name_attribute: String,
-
-	/// Root of the searches for admin users.
-	///
-	/// Defaults to `base_dn` if empty.
-	///
-	/// example: "ou=admins,dc=example,dc=org"
-	///
-	/// default: ""
-	#[serde(default)]
-	pub admin_base_dn: String,
-
-	/// The LDAP search filter to find administrative users for continuwuity.
-	///
-	/// If left blank, administrative state must be configured manually for each
-	/// user.
-	///
-	/// You can use the variable `{username}` that will be replaced by the
-	/// entered username for more complex filters.
-	///
-	/// example: "(objectClass=conduwuitAdmin)" or "(uid={username})"
-	///
-	/// default: ""
-	#[serde(default)]
-	pub admin_filter: String,
+	pub foci: Vec<RtcTransport>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -2541,7 +2686,15 @@ pub struct SmtpConfig {
 	///
 	/// For a guide on the accepted URI syntax, consult Lettre's documentation:
 	/// https://docs.rs/lettre/latest/lettre/transport/smtp/struct.AsyncSmtpTransport.html#method.from_url
-	pub connection_uri: String,
+	pub connection_uri: Option<String>,
+
+	/// Same as `connection_uri`, except loaded from a file. If `connection_uri`
+	/// is defined, it is prioritized and `connection_uri_file` is ignored.
+	///
+	/// The file will be read once, when Continuwuity starts. It is not
+	/// currently reread when the server configuration is reloaded. If the file
+	/// cannot be read, Continuwuity will fail to start.
+	pub connection_uri_file: Option<PathBuf>,
 
 	/// The outgoing address which will be used for sending emails.
 	///
@@ -2552,8 +2705,10 @@ pub struct SmtpConfig {
 	/// - `address@domain.org` to not use a name
 	pub sender: Mailbox,
 
-	/// Whether to require that users provide an email address when they
-	/// register.
+	/// Whether to allow public registration with an email address.
+	///
+	/// Note that, if this option is enabled, anyone will be able to register an
+	/// account with just an email address.
 	///
 	/// If either this option or `require_email_for_token_registration` are set,
 	/// users will not be allowed to remove their email address.
@@ -2563,7 +2718,8 @@ pub struct SmtpConfig {
 	pub require_email_for_registration: bool,
 
 	/// Whether to require that users who register with a registration token
-	/// provide an email address.
+	/// provide an email address. This option is independent of
+	/// `require_email_for_registration`.
 	///
 	/// default: false
 	#[serde(default)]
@@ -2591,6 +2747,84 @@ pub struct PlayReviewConfig {
 	pub code: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[config_example_generator(
+	filename = "conduwuit-example.toml",
+	section = "global.registration_terms",
+	optional = "true"
+)]
+pub struct RegistrationTerms {
+	/// The language code to provide to clients along with the policy documents.
+	///
+	/// default: "en"
+	pub language: String,
+	/// Policy documents, such as terms and conditions or a privacy policy,
+	/// which users must agree to when registering an account.
+	///
+	/// Example:
+	/// ```ignore
+	/// [global.registration_terms.documents]
+	/// privacy_policy = { name = "Privacy Policy", url = "https://homeserver.example/en/privacy_policy.html" }
+	/// ```
+	pub documents: BTreeMap<String, TermsDocument>,
+}
+
+impl<'de> Deserialize<'de> for RegistrationTerms {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Repr {
+			Current {
+				#[serde(default = "default_terms_language")]
+				language: String,
+				documents: BTreeMap<String, TermsDocument>,
+			},
+			Legacy(BTreeMap<String, BTreeMap<String, TermsDocument>>),
+		}
+
+		match Repr::deserialize(deserializer)? {
+			| Repr::Current { language, documents } => Ok(Self { language, documents }),
+			| Repr::Legacy(legacy) => {
+				let translated: Vec<_> = legacy
+					.values()
+					.filter(|translations| !translations.is_empty())
+					.collect();
+				let language = ["en", "ru"]
+					.into_iter()
+					.find(|language| {
+						!translated.is_empty()
+							&& translated
+								.iter()
+								.all(|translations| translations.contains_key(*language))
+					})
+					.map(str::to_owned)
+					.or_else(|| {
+						translated
+							.iter()
+							.flat_map(|translations| translations.keys())
+							.min()
+							.cloned()
+					})
+					.unwrap_or_else(default_terms_language);
+				let documents = legacy
+					.into_iter()
+					.filter_map(|(id, translations)| {
+						let document = translations
+							.get(&language)
+							.or_else(|| translations.values().next())?;
+						Some((id, document.clone()))
+					})
+					.collect();
+
+				Ok(Self { language, documents })
+			},
+		}
+	}
+}
+
 /// A policy document for use with a m.login.terms stage.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TermsDocument {
@@ -2598,10 +2832,280 @@ pub struct TermsDocument {
 	pub url: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[config_example_generator(
+	filename = "conduwuit-example.toml",
+	section = "global.oauth",
+	optional = "true"
+)]
+pub struct OauthConfig {
+	/// The compatibility mode to use for OAuth.
+	///
+	/// - "disabled": OAuth will be unavailable. Users will only be able to log
+	///   in using legacy authentication.
+	/// - "hybrid": OAuth and legacy authentication will both be available. Some
+	///   clients may only use one or the other.
+	/// - "exclusive": Only OAuth will be available. Clients which require
+	///   legacy authentication will be unable to log in.
+	///
+	/// default: "hybrid"
+	#[serde(default)]
+	compatibility_mode: OAuthMode,
+
+	/// display: hidden
+	pub oidc: Option<OidcConfig>,
+}
+
+impl OauthConfig {
+	#[must_use]
+	pub fn compatibility_mode(&self) -> OAuthMode {
+		if self.oidc.is_some() {
+			OAuthMode::Exclusive
+		} else {
+			self.compatibility_mode
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthMode {
+	Disabled,
+	#[default]
+	Hybrid,
+	Exclusive,
+}
+
+impl OAuthMode {
+	#[must_use]
+	pub fn uiaa_available(&self) -> bool { matches!(self, Self::Disabled | Self::Hybrid) }
+
+	#[must_use]
+	pub fn oauth_available(&self) -> bool { matches!(self, Self::Hybrid | Self::Exclusive) }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[config_example_generator(
+	filename = "conduwuit-example.toml",
+	section = "global.oauth.oidc",
+	optional = "true",
+	subheader = "\
+# Uncommenting this section will enable Continuwuity's support for
+# authenticating users using an OpenID Connect-compatible identity provider.
+# This is referred to as \"delegated authentication\".
+#
+# IMPORTANT NOTE: When delegated authentication is active, Continuwuity will behave as if
+# the `global.oauth.compatibility_mode` setting is set to `exclusive`.
+# Matrix clients which do not support OAuth login (also referred to as \"next-gen auth\") will \
+	             NOT be able
+# to log in while delegated authentication is active."
+)]
+pub struct OidcConfig {
+	/// The OIDC issuer URL. Continuwuity will use OpenID Connect Discovery to
+	/// automatically fetch the identity provider's metadata from this URL.
+	/// Generally you should set this to the base domain your identity provider
+	/// runs on.
+	pub discovery_url: String,
+
+	/// The OAuth client ID for Continuwuity to use when communicating with the
+	/// identity provider.
+	pub client_id: ClientId,
+
+	/// The OAuth client secret for Continuwuity to use when communicating with
+	/// the identity provider.
+	pub client_secret: Option<ClientSecret>,
+
+	/// A path to a file which Continuwuity will read the client secret from.
+	/// If this option is set, it will override `client_secret`.
+	///
+	/// The server will fail to start if the file cannot be read.
+	pub client_secret_file: Option<PathBuf>,
+
+	/// Additional scopes Continuwuity should request from the IDP. This may be
+	/// necessary to access certain claims. Continuwuity always requests the
+	/// `openid` scope, regardless of the contents of this option,
+	/// and will also request the `profile` scope by default if this option is
+	/// not set.
+	///
+	/// default: ["profile"]
+	#[serde(default = "default_additional_scopes")]
+	pub additional_scopes: Vec<Scope>,
+
+	/// Additional trusted audiences that Continuwuity will accept in the `aud`
+	/// claim of the OIDC token returned by the IDP. If your identity
+	/// provider includes other values in the `aud` claim in addition to the
+	/// client ID, they must be listed here for Continuwuity to accept them.
+	///
+	/// Most deployments will not need to set this, because most identity
+	/// providers only include the client ID in the `aud` claim by default.
+	///
+	/// default: []
+	#[serde(default)]
+	pub additional_trusted_audiences: BTreeSet<Audience>,
+
+	/// The name of the identity provider. If this is set, the login page's
+	/// button reads "Continue with <name>" instead of just "Continue".
+	///
+	/// example: "Kanidm"
+	pub provider_name: Option<String>,
+
+	/// The URL of an icon for the identity provider, shown on the login page
+	/// next to its name.
+	///
+	/// example: "https://idm.example.com/pkg/img/logo-square.svg"
+	pub provider_icon: Option<Url>,
+
+	/// Whether the user should be prompted to choose a localpart
+	/// when signing in for the first time. If this is `false`, Continuwuity
+	/// will attempt to use the value of the `preferred_username_claim`
+	/// (see below) as the user's localpart. Authentication will
+	/// fail if this claim is missing or is not a valid localpart.
+	///
+	/// default: true
+	#[serde(default = "true_fn")]
+	pub prompt_for_localpart: bool,
+
+	/// The claim to use for the user's localpart, if `prompt_for_localpart` is
+	/// false.
+	///
+	/// default: "preferred_username"
+	#[serde(default = "default_preferred_username_claim")]
+	pub preferred_username_claim: String,
+
+	/// The claim which will be used to set the user's email address,
+	/// either on initial registration or on every login depending on
+	/// the value of `profile_key_import_mode`. Continuwuity assumes that
+	/// the IDP has taken care of verifying that the user controls the email
+	/// address it provides.
+	///
+	/// This option does nothing if SMTP is not configured.
+	///
+	/// If this option is set, and `profile_key_import_mode` is `on_login`,
+	/// users will not be able to change their email addresses themselves.
+	///
+	/// default: "email"
+	pub email_claim: Option<String>,
+
+	/// Defines how claims returned from the IDP should be mapped to a user's
+	/// profile data. The profile field named in each key will be set from the
+	/// claim named in the corresponding value when the user first registers,
+	/// and possibly on subsequent logins as well, depending on the value of
+	/// `profile_key_import_mode` (see below).
+	///
+	/// Per-room overrides to the user's display name or avatar will be
+	/// preserved by the import process.
+	///
+	/// SECURITY NOTE: For the following profile fields, Continuwuity will treat
+	/// the value of the mapped claim as an HTTP URL and upload the file located
+	/// at that URL to its internal media repository:
+	///
+	/// - `avatar_url`
+	/// - `chat.commet.profile_banner`
+	///
+	/// If you map these fields to claims, make sure your users cannot set those
+	/// claims to arbitrary URLs.
+	///
+	/// default: { displayname = "name" }
+	#[serde(default = "default_profile_key_map")]
+	pub profile_key_map: HashMap<String, String>,
+
+	/// When profile keys should be imported from the IDP's claims.
+	///
+	/// - "on_registration": Listed keys will be imported once, when the user
+	///   logs in for the first time and their shadow account is created.
+	/// - "on_login": Listed keys will be imported every time the user logs in.
+	///   Additionally, users will not be able to manually edit any listed keys
+	///   through their Matrix client.
+	///
+	/// default: "on_registration"
+	#[serde(default)]
+	pub profile_key_import_mode: OidcProfileKeyImportMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcProfileKeyImportMode {
+	#[default]
+	OnRegistration,
+	OnLogin,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum TrustedServer {
+	Config(TrustedServerConfig),
+	Name(OwnedServerName),
+}
+
+impl TrustedServer {
+	#[must_use]
+	pub fn server_name(&self) -> &ServerName {
+		match self {
+			| Self::Name(server_name) => server_name,
+			| Self::Config(config) => &config.server_name,
+		}
+	}
+
+	#[must_use]
+	pub fn verify_keys(&self) -> &[Base64] {
+		let Self::Config(config) = self else {
+			return &[];
+		};
+		config.verify_keys.as_slice()
+	}
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TrustedServerConfig {
+	pub server_name: OwnedServerName,
+	#[serde(default)]
+	pub verify_keys: Vec<Base64>,
+}
+
+impl TrustedServerConfig {
+	#[must_use]
+	pub fn new(server_name: OwnedServerName) -> Self {
+		Self { server_name, verify_keys: Vec::new() }
+	}
+}
+
+#[derive(Debug)]
+pub struct PerMinuteRatelimiter<K: Hash + Eq + Clone> {
+	ratelimiter: DefaultKeyedRateLimiter<K>,
+}
+
+impl<K: Hash + Eq + Clone> PerMinuteRatelimiter<K> {
+	fn new(quota: Quota) -> Self { Self { ratelimiter: RateLimiter::keyed(quota) } }
+}
+
+impl<K: Hash + Eq + Clone> Deref for PerMinuteRatelimiter<K> {
+	type Target = DefaultKeyedRateLimiter<K>;
+
+	fn deref(&self) -> &Self::Target { &self.ratelimiter }
+}
+
+impl<'de, K: Hash + Eq + Clone> Deserialize<'de> for PerMinuteRatelimiter<K> {
+	fn deserialize<D>(deserializer: D) -> std::prelude::v1::Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let max_burst = NonZero::<u32>::deserialize(deserializer)?;
+
+		Ok(Self::new(Quota::per_minute(max_burst)))
+	}
+}
+
 const DEPRECATED_KEYS: &[&str] = &[
+	"allow_check_for_updates",
+	"allow_moderators_to_view_redacted_content",
+	"allow_sticky_events",
 	"cache_capacity",
 	"conduit_cache_capacity_modifier",
 	"max_concurrent_requests",
+	"otlp_protocol",
+	"request_ip_source",
+	"roomid_spacehierarchy_cache_capacity",
+	"unredacted_content_max_age_secs",
 	"well_known_client",
 	"well_known_server",
 	"well_known_support_page",
@@ -2612,6 +3116,36 @@ const DEPRECATED_KEYS: &[&str] = &[
 ];
 
 impl Config {
+	/// Returns the capped linear retry delay for a federation send attempt.
+	#[must_use]
+	pub fn sender_retry_backoff(&self, attempt: u32) -> Duration {
+		crate::utils::linear_backoff(
+			Duration::from_secs(self.sender_retry_backoff_base),
+			Duration::from_secs(self.sender_retry_backoff_limit),
+			attempt,
+		)
+	}
+
+	/// Get the base domain to use for user-facing URLs.
+	#[must_use]
+	pub fn get_client_domain(&self) -> Url {
+		self.well_known.client.clone().unwrap_or_else(|| {
+			let host = self.server_name.host();
+			format!("https://{host}")
+				.as_str()
+				.try_into()
+				.expect("server name should be a valid host")
+		})
+	}
+
+	/// Contact for the VAPID `sub` claim.
+	#[must_use]
+	pub fn webpush_vapid_contact(&self) -> Url {
+		self.get_client_domain()
+			.join("/_continuwuity/about")
+			.expect("about page is a valid path")
+	}
+
 	/// Pre-initialize config
 	pub fn load(paths: &[PathBuf]) -> Result<Figment> {
 		let envs = [
@@ -2640,7 +3174,8 @@ impl Config {
 			.extract::<Self>()
 			.map_err(|e| err!("There was a problem with your configuration file: {e}"))?;
 
-		// don't start if we're listening on both UNIX sockets and TCP at same time
+		// don't start if we're listening on both UNIX sockets and TCP at same
+		// time
 		check::is_dual_listening(raw_config)?;
 
 		Ok(config)
@@ -2677,6 +3212,19 @@ impl Config {
 	}
 
 	pub fn check(&self) -> Result<(), Error> { check(self) }
+
+	#[cfg(debug_assertions)]
+	#[inline]
+	#[must_use]
+	pub fn enable_challengeless_registration(&self) -> bool {
+		cfg!(feature = "openreg")
+			&& self.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse
+	}
+
+	#[cfg(not(debug_assertions))]
+	#[inline(always)]
+	#[must_use]
+	pub fn enable_challengeless_registration(&self) -> bool { false }
 }
 
 fn true_fn() -> bool { true }
@@ -2731,8 +3279,6 @@ fn default_servernameevent_data_cache_capacity() -> u32 {
 
 fn default_stateinfo_cache_capacity() -> u32 { parallelism_scaled_u32(100) }
 
-fn default_roomid_spacehierarchy_cache_capacity() -> u32 { parallelism_scaled_u32(1000) }
-
 fn default_dns_cache_entries() -> u32 { 32768 }
 
 fn default_dns_min_ttl() -> u64 { 60 * 180 }
@@ -2767,7 +3313,7 @@ fn default_federation_conn_timeout() -> u64 { 10 }
 
 fn default_federation_timeout() -> u64 { 60 }
 
-fn default_policy_server_request_timeout() -> u64 { 10 }
+fn default_policy_server_request_timeout() -> u64 { 30 }
 
 fn default_federation_idle_timeout() -> u64 { 25 }
 
@@ -2777,7 +3323,9 @@ fn default_sender_timeout() -> u64 { 180 }
 
 fn default_sender_idle_timeout() -> u64 { 180 }
 
-fn default_sender_retry_backoff_limit() -> u64 { 86400 }
+fn default_sender_retry_backoff_base() -> u64 { 10 }
+
+fn default_sender_retry_backoff_limit() -> u64 { 604_800 }
 
 fn default_appservice_timeout() -> u64 { 35 }
 
@@ -2789,9 +3337,11 @@ fn default_pusher_timeout() -> u64 { 60 }
 
 fn default_pusher_idle_timeout() -> u64 { 15 }
 
-fn default_max_fetch_prev_events() -> u16 { 192_u16 }
+fn default_max_fetch_prev_events() -> u16 { 1024 }
 
 fn default_max_concurrent_inbound_transactions() -> usize { 150 }
+
+fn default_remote_join_pdu_queue_capacity() -> usize { 50 }
 
 fn default_transaction_id_cache_max_age_secs() -> u64 { 60 * 60 * 2 }
 
@@ -2811,12 +3361,18 @@ fn default_otlp_filter() -> String {
 		.to_owned()
 }
 
-fn default_otlp_protocol() -> String { "http".to_owned() }
-
 fn default_tracing_flame_output_path() -> String { "./tracing.folded".to_owned() }
 
-fn default_trusted_servers() -> Vec<OwnedServerName> {
-	vec![OwnedServerName::try_from("matrix.org").unwrap()]
+fn default_trusted_servers() -> Vec<TrustedServer> {
+	let trusted_servers = vec![
+		ruma::owned_server_name!("continuwuity.org"),
+		ruma::owned_server_name!("continuwuity.rocks"),
+		ruma::owned_server_name!("matrix.org"),
+	];
+	trusted_servers
+		.into_iter()
+		.map(TrustedServer::Name)
+		.collect()
 }
 
 /// do debug logging by default for debug builds
@@ -2892,6 +3448,8 @@ fn default_rocksdb_stats_level() -> u8 { 1 }
 #[inline]
 pub fn default_default_room_version() -> RoomVersionId { RoomVersionId::V12 }
 
+fn default_extremity_threshold() -> u8 { 10 }
+
 fn default_ip_range_denylist() -> Vec<String> {
 	vec![
 		"127.0.0.0/8".to_owned(),
@@ -2951,8 +3509,6 @@ fn parallelism_scaled_u32(val: u32) -> u32 {
 
 fn parallelism_scaled(val: usize) -> usize { val.saturating_mul(sys::available_parallelism()) }
 
-fn default_trusted_server_batch_size() -> usize { 256 }
-
 fn default_db_pool_workers() -> usize {
 	sys::available_parallelism()
 		.saturating_mul(4)
@@ -2979,18 +3535,22 @@ fn default_client_shutdown_timeout() -> u64 { 15 }
 
 fn default_sender_shutdown_timeout() -> u64 { 5 }
 
-// blurhashing defaults recommended by https://blurha.sh/
-// 2^25
-pub(super) fn default_blurhash_max_raw_size() -> u64 { 33_554_432 }
+fn default_terms_language() -> String { "en".to_owned() }
 
-pub(super) fn default_blurhash_x_component() -> u32 { 4 }
+fn default_preferred_username_claim() -> String { "preferred_username".to_owned() }
 
-pub(super) fn default_blurhash_y_component() -> u32 { 3 }
+fn default_profile_key_map() -> HashMap<String, String> {
+	HashMap::from_iter([(ProfileFieldName::DisplayName.to_string(), "name".to_owned())])
+}
 
-// end recommended & blurhashing defaults
+fn default_unauthenticated_request_ratelimit<K: Hash + Eq + Clone>() -> PerMinuteRatelimiter<K> {
+	PerMinuteRatelimiter::new(Quota::per_minute(30.try_into().unwrap()))
+}
 
-fn default_ldap_search_filter() -> String { "(objectClass=*)".to_owned() }
+fn default_additional_scopes() -> Vec<Scope> { vec![Scope::new("profile".to_owned())] }
 
-fn default_ldap_uid_attribute() -> String { String::from("uid") }
-
-fn default_ldap_name_attribute() -> String { String::from("givenName") }
+// NOTE: This must be declared *after* every config struct in this file. The
+// example config generator writes sections in macro expansion order, and the
+// `global` section truncates the file, so declaring this module any earlier
+// causes its sections to be wiped from the generated example config.
+pub mod experiments;

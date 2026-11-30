@@ -1,38 +1,239 @@
-use std::{cmp, collections::HashMap, future::ready};
+use std::{
+	cmp,
+	collections::{BTreeMap, HashMap},
+	future::ready,
+	pin::Pin,
+	sync::Arc,
+	time::Instant,
+};
 
 use conduwuit::{
-	Err, Event, Pdu, Result, debug, debug_info, debug_warn, err, error, info,
+	Err, Error, Event, Pdu, PduCount, Result, debug, debug_info, debug_warn, err, error, info,
 	result::NotFound,
 	trace,
 	utils::{
 		IterStream, ReadyExt,
-		stream::{TryExpect, TryIgnore},
+		stream::{TryExpect, TryIgnore, WidebandExt, automatic_width},
+		to_canonical_object,
 	},
 	warn,
 };
-use database::Json;
+use database::{Database, Deserialized, Ignore, Json};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use ruma::{
-	OwnedRoomId, OwnedUserId, RoomId, UserId,
+	MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
+	api::OAuthClientScope,
 	events::{
 		AnyStrippedStateEvent, GlobalAccountDataEventType, StateEventType,
 		push_rules::PushRulesEvent,
 		room::member::{MembershipState, RoomMemberEventContent},
 	},
 	push::Ruleset,
-	serde::Raw,
+	serde::{Raw, from_raw_json_value},
+};
+use serde::Deserialize;
+use serde_json::{Value, value::to_raw_value};
+
+use crate::{
+	Services, media, rooms,
+	rooms::{short::ShortStateHash, timeline::RawPduId},
 };
 
-use crate::{Services, media, rooms::short::ShortStateHash};
+type MigrationFn =
+	for<'a> fn(&'a Services) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
-/// The current schema version.
-/// - If database is opened at greater version we reject with error. The
-///   software must be updated for backward-incompatible changes.
-/// - If database is opened at lesser version we apply migrations up to this.
-///   Note that named-feature migrations may also be performed when opening at
-///   equal or lesser version. These are expected to be backward-compatible.
-pub(crate) const DATABASE_VERSION: u64 = 18;
+enum DatabaseMigrationStep {
+	Migration(&'static str, MigrationFn),
+	VersionBump(u64),
+}
+
+static MIGRATIONS: &[DatabaseMigrationStep] = const {
+	use DatabaseMigrationStep::*;
+
+	macro_rules! migration {
+		($name:expr => $function:path) => {
+			Migration($name, |services| {
+				Box::pin(async {
+					let db = &services.db;
+
+					if db["global"].get($name).await.is_not_found() {
+						info!("Starting migration {}", $name);
+						let cork = db.cork_and_sync();
+
+						$function(services)
+							.await
+							.map_err(|err| err!("Failed to run migration {}: {err}", $name))?;
+
+						drop(cork);
+						db["global"].insert($name, []);
+						db.db.sort()?;
+					}
+
+					Ok(())
+				})
+			})
+		};
+
+		($name:ident) => {
+// cargo fmt really wants this to be left-aligned, I guess?
+migration!(stringify!($name) => $name)
+		};
+	}
+
+	// When you're writing a migration that makes backwards-incompatible
+	// changes, you need to use `VersionBump` to keep old versions from
+	// accepting the new database. The `VersionBump` command should come
+	// _before_ your migration, which ensures that old versions will reject
+	// the new database even if the server crashes or restarts while your
+	// migration is running.
+
+	// If your migration is backwards-compatible, meaning that its changes can
+	// be understood by a version of continuwuity that has not run it, it
+	// doesn't need a version bump. Use your best discretion when deciding what
+	// "be understood" means. Also, make sure to add a comment that explains
+	// why the bump was necessary, for the sake of future developers.
+
+	// Database versions should increase monotonically (you'll get a const-eval
+	// panic if they don't) and linearly. I don't know why conduit skipped
+	// from 13 to 17, don't bother asking.
+
+	&[
+		// Begin pre-fork logic. We don't have insight into why this works
+		// the way it does, so there are no comments here.
+		VersionBump(12),
+		migration!(fix_push_rule_names),
+		VersionBump(13),
+		migration!(fix_server_default_push_rules),
+		VersionBump(17),
+		migration!("feat_sha256_media" => media::migrations::migrate_sha256_media),
+		migration!(fix_bad_double_separator_in_state_cache),
+		migration!(retroactively_fix_bad_data_from_roomuserid_joined),
+		migration!(fix_referencedevents_missing_sep),
+		migration!(fix_readreceiptid_readreceipt_duplicates),
+		// End pre-fork logic.
+
+		// v18: `fix_corrupt_msc4133_fields` will change the
+		// `us.cloke.msc4175.tz` field in a way that old versions don't
+		// understand.
+		VersionBump(18),
+		migration!(fix_corrupt_msc4133_fields),
+		// v19: `populate_userroomid_leftstate_table` will put data in the
+		// values of `userroomid_leftstate` that old versions will fail to
+		// deserialize because they expect the values to be empty.
+		VersionBump(19),
+		migration!(populate_userroomid_leftstate_table),
+		// This is backwards compatible because it fixes some data that clients
+		// care about but we don't.
+		migration!(fix_local_invite_state),
+		// v20: Old versions expect remote users to be tracked in
+		// `userid_password`. This migration moves them to a different keyspace.
+		VersionBump(20),
+		migration!(split_userid_password),
+		// This is backwards compatible because old versions will recreate the
+		// keyspace if it's missing.
+		migration!("drop_roomsynctoken_shortstatehash" => obliterate_roomsynctoken_shortstatehash_with_extreme_prejudice),
+		// v21: `unembed_unsigned_info` will remove `unsigned` data from PDUs
+		// that old versions expect to be embedded.
+		VersionBump(21),
+		// This migration can take several hours on old databases, so we run it
+		// in the background to keep the service manager from killing us for
+		// taking too long to start. Future maintainers: !!! BE VERY CAREFUL !!!
+		// if you need to write more migrations like this! This one is fine
+		// because it deletes data that we don't check anymore, but migrations
+		// which replace existing data that we do check should NOT run in
+		// the background. If they do, the server will finish starting up and
+		// might access data that the migration hasn't gotten to yet.
+		Migration("unembed_unsigned_info", |services| {
+			Box::pin(async {
+				if services.db["global"]
+					.get(b"unembed_unsigned_info")
+					.await
+					.is_not_found()
+				{
+					let db = services.db.clone();
+					let metadata = services.rooms.metadata.clone();
+					let timeline = services.rooms.timeline.clone();
+
+					services.server.runtime().spawn(async move {
+						unembed_unsigned_info(metadata, timeline).await;
+						db["global"].insert(b"unembed_unsigned_info", []);
+					});
+				}
+
+				Ok(())
+			})
+		}),
+		// This is backwards compatible because old versions will recreate the
+		// keyspace if it's missing.
+		migration!(drop_server_signingkeys),
+		// v22: Old versions will fail to deserialize the fixed OAuth scope
+		// names, preventing users from signing in.
+		VersionBump(22),
+		migration!(fix_oauth_scope_names),
+		// Removes any extremities in roomid_pduleaves that we do not know about
+		// (and consequently should not reference).
+		migration!(remove_unknown_extremities),
+		// Re-calculates extremities for any rooms that actually lack any
+		// extremities at all.
+		migration!(consistency_check_extremity_tracker),
+		// This is backwards compatible because old versions never read the
+		// account data entries it removes.
+		migration!(remove_replaced_account_data),
+		// This is backwards compatible because old versions ignore the
+		// `roomts_pduid` keyspace.
+		Migration(rooms::timeline::TIMESTAMP_INDEX_MIGRATION, |services| {
+			Box::pin(async {
+				let global = &services.db["global"];
+				if global
+					.exists(rooms::timeline::TIMESTAMP_INDEX_MIGRATION)
+					.await
+					.is_ok()
+				{
+					return Ok(());
+				}
+
+				let until = match global.get(ROOMTS_UNTIL).await.deserialized::<u64>() {
+					| Ok(until) => until,
+					| Err(_) => {
+						let until = services.globals.current_count()?;
+						global.insert(ROOMTS_UNTIL, until.to_be_bytes());
+						until
+					},
+				};
+
+				services
+					.server
+					.runtime()
+					.spawn(populate_roomts_pduid(services.db.clone(), until));
+
+				Ok(())
+			})
+		}),
+	]
+};
+
+pub(crate) const DATABASE_VERSION: u64 = const {
+	let mut latest_version = 0_u64;
+	// TODO: refactor once slice iter is const stable
+	let mut i = 0;
+
+	while i < MIGRATIONS.len() {
+		if let DatabaseMigrationStep::VersionBump(version) = &MIGRATIONS[i] {
+			if *version > latest_version {
+				latest_version = *version;
+			} else {
+				panic!("Database version must monotonically increase");
+			}
+		}
+		i += 1;
+	}
+
+	latest_version
+};
+
+// This should match the first `VersionBump` in `MIGRATIONS`.
+const OLDEST_SUPPORTED_VERSION: u64 = 11;
 
 pub(crate) async fn migrations(services: &Services) -> Result<()> {
 	let users_count = services.users.count().await;
@@ -41,7 +242,7 @@ pub(crate) async fn migrations(services: &Services) -> Result<()> {
 	// requires recreating the database from scratch.
 	if users_count > 0 {
 		let server_user = &services.globals.server_user;
-		if !services.users.exists(server_user).await {
+		if !services.users.status(server_user).await.is_found() {
 			error!("The {server_user} server user does not exist, and the database is not new.");
 			return Err!(Database(
 				"Cannot reuse an existing database after changing the server name, please \
@@ -63,14 +264,11 @@ async fn fresh(services: &Services) -> Result<()> {
 
 	services.globals.db.bump_database_version(DATABASE_VERSION);
 
-	db["global"].insert(b"feat_sha256_media", []);
-	db["global"].insert(b"fix_bad_double_separator_in_state_cache", []);
-	db["global"].insert(b"retroactively_fix_bad_data_from_roomuserid_joined", []);
-	db["global"].insert(b"fix_referencedevents_missing_sep", []);
-	db["global"].insert(b"fix_readreceiptid_readreceipt_duplicates", []);
-	db["global"].insert(b"fix_corrupt_msc4133_fields", []);
-	db["global"].insert(b"populate_userroomid_leftstate_table", []);
-	db["global"].insert(b"fix_local_invite_state", []);
+	for step in MIGRATIONS {
+		if let DatabaseMigrationStep::Migration(key, _) = step {
+			db["global"].insert(key, []);
+		}
+	}
 
 	// Create the admin room and server user on first run
 	info!("Creating admin room and server user");
@@ -86,37 +284,31 @@ async fn fresh(services: &Services) -> Result<()> {
 
 /// Apply any migrations
 async fn migrate(services: &Services) -> Result<()> {
-	let db = &services.db;
-	let config = &services.server.config;
-
-	if services.globals.db.database_version().await < 11 {
+	if services.globals.db.database_version().await < OLDEST_SUPPORTED_VERSION {
 		return Err!(Database(
-			"Database schema version {} is no longer supported",
+			"Database schema version {} is too old to migrate. Please use an old version of \
+			 conduwuit to migrate to version 11 and then run Continuwuity again.",
 			services.globals.db.database_version().await
 		));
 	}
 
-	if services.globals.db.database_version().await < 12 {
-		db_lt_12(services)
-			.await
-			.map_err(|e| err!("Failed to run v12 migrations: {e}"))?;
+	for step in MIGRATIONS {
+		match step {
+			| DatabaseMigrationStep::Migration(_, migration) => {
+				migration(services).await?;
+			},
+			| DatabaseMigrationStep::VersionBump(version) => {
+				if services.globals.db.database_version().await < *version {
+					services.globals.db.bump_database_version(*version);
+					info!("Bumped database version to {version}.");
+				}
+			},
+		}
 	}
 
-	// This migration can be reused as-is anytime the server-default rules are
-	// updated.
-	if services.globals.db.database_version().await < 13 {
-		db_lt_13(services)
-			.await
-			.map_err(|e| err!("Failed to run v13 migrations: {e}"))?;
-	}
-
-	if db["global"].get(b"feat_sha256_media").await.is_not_found() {
-		media::migrations::migrate_sha256_media(services)
-			.await
-			.map_err(|e| err!("Failed to run SHA256 media migration: {e}"))?;
-	} else if config.media_startup_check {
+	if services.config.media_startup_check {
 		info!("Starting media startup integrity check.");
-		let now = std::time::Instant::now();
+		let now = Instant::now();
 		media::migrations::checkup_sha256_media(services)
 			.await
 			.map_err(|e| err!("Failed to verify media integrity: {e}"))?;
@@ -124,108 +316,6 @@ async fn migrate(services: &Services) -> Result<()> {
 			"Finished media startup integrity check in {} seconds.",
 			now.elapsed().as_secs_f32()
 		);
-	}
-
-	if db["global"]
-		.get(b"fix_bad_double_separator_in_state_cache")
-		.await
-		.is_not_found()
-	{
-		info!("Running migration 'fix_bad_double_separator_in_state_cache'");
-		fix_bad_double_separator_in_state_cache(services)
-			.await
-			.map_err(|e| {
-				err!("Failed to run 'fix_bad_double_separator_in_state_cache' migration: {e}")
-			})?;
-	}
-
-	if db["global"]
-		.get(b"retroactively_fix_bad_data_from_roomuserid_joined")
-		.await
-		.is_not_found()
-	{
-		info!("Running migration 'retroactively_fix_bad_data_from_roomuserid_joined'");
-		retroactively_fix_bad_data_from_roomuserid_joined(services)
-			.await
-			.map_err(|e| {
-				err!(
-					"Failed to run 'retroactively_fix_bad_data_from_roomuserid_joined' \
-					 migration: {e}"
-				)
-			})?;
-	}
-
-	if db["global"]
-		.get(b"fix_referencedevents_missing_sep")
-		.await
-		.is_not_found()
-		|| services.globals.db.database_version().await < 17
-	{
-		info!("Running migration 'fix_referencedevents_missing_sep'");
-		fix_referencedevents_missing_sep(services)
-			.await
-			.map_err(|e| {
-				err!("Failed to run 'fix_referencedevents_missing_sep' migration': {e}")
-			})?;
-	}
-
-	if db["global"]
-		.get(b"fix_readreceiptid_readreceipt_duplicates")
-		.await
-		.is_not_found()
-		|| services.globals.db.database_version().await < 17
-	{
-		info!("Running migration 'fix_readreceiptid_readreceipt_duplicates'");
-		fix_readreceiptid_readreceipt_duplicates(services)
-			.await
-			.map_err(|e| {
-				err!("Failed to run 'fix_readreceiptid_readreceipt_duplicates' migration': {e}")
-			})?;
-	}
-
-	if services.globals.db.database_version().await < 17 {
-		services.globals.db.bump_database_version(17);
-		info!("Migration: Bumped database version to 17");
-	}
-
-	if db["global"]
-		.get(FIXED_CORRUPT_MSC4133_FIELDS_MARKER)
-		.await
-		.is_not_found()
-	{
-		info!("Running migration 'fix_corrupt_msc4133_fields'");
-		fix_corrupt_msc4133_fields(services)
-			.await
-			.map_err(|e| err!("Failed to run 'fix_corrupt_msc4133_fields' migration': {e}"))?;
-	}
-
-	if services.globals.db.database_version().await < 18 {
-		services.globals.db.bump_database_version(18);
-		info!("Migration: Bumped database version to 18");
-	}
-
-	if db["global"]
-		.get(POPULATED_USERROOMID_LEFTSTATE_TABLE_MARKER)
-		.await
-		.is_not_found()
-	{
-		info!("Running migration 'populate_userroomid_leftstate_table'");
-		populate_userroomid_leftstate_table(services)
-			.await
-			.map_err(|e| {
-				err!("Failed to run 'populate_userroomid_leftstate_table' migration': {e}")
-			})?;
-	}
-
-	if db["global"]
-		.get(FIXED_LOCAL_INVITE_STATE_MARKER)
-		.await
-		.is_not_found()
-	{
-		info!("Running migration 'fix_local_invite_state'");
-		fix_local_invite_state(services)
-			.await
-			.map_err(|e| err!("Failed to run 'fix_local_invite_state' migration': {e}"))?;
 	}
 
 	assert_eq!(
@@ -242,8 +332,14 @@ async fn migrate(services: &Services) -> Result<()> {
 		if !patterns.is_empty() {
 			services
 				.users
-				.stream()
-				.filter(|user_id| services.users.is_active_local(user_id))
+				.stream_local_users()
+				.filter_map(async |user_id| {
+					if services.users.status(&user_id).await.is_found() {
+						Some(user_id)
+					} else {
+						None
+					}
+				})
 				.ready_for_each(|user_id| {
 					let matches = patterns.matches(user_id.localpart());
 					if matches.matched_any() {
@@ -264,14 +360,7 @@ async fn migrate(services: &Services) -> Result<()> {
 	{
 		let patterns = services.globals.forbidden_alias_names();
 		if !patterns.is_empty() {
-			for room_id in services
-				.rooms
-				.metadata
-				.iter_ids()
-				.map(ToOwned::to_owned)
-				.collect::<Vec<_>>()
-				.await
-			{
+			for room_id in services.rooms.metadata.iter_ids().collect::<Vec<_>>().await {
 				services
 					.rooms
 					.alias
@@ -301,11 +390,11 @@ async fn migrate(services: &Services) -> Result<()> {
 	Ok(())
 }
 
-async fn db_lt_12(services: &Services) -> Result<()> {
+async fn fix_push_rule_names(services: &Services) -> Result<()> {
 	for username in &services
 		.users
-		.list_local_users()
-		.map(ToOwned::to_owned)
+		.stream_local_users()
+		.ready_filter(|user| services.globals.user_is_local(user))
 		.collect::<Vec<OwnedUserId>>()
 		.await
 	{
@@ -318,11 +407,15 @@ async fn db_lt_12(services: &Services) -> Result<()> {
 			},
 		};
 
-		let mut account_data: PushRulesEvent = services
+		let Some(mut account_data) = services
 			.account_data
-			.get_global(&user, GlobalAccountDataEventType::PushRules)
+			.get_global::<PushRulesEvent>(&user, GlobalAccountDataEventType::PushRules)
 			.await
-			.expect("Username is invalid");
+			.ok()
+		else {
+			// Skip users with no push rules
+			continue;
+		};
 
 		let rules_list = &mut account_data.content.global;
 
@@ -376,16 +469,14 @@ async fn db_lt_12(services: &Services) -> Result<()> {
 			.await?;
 	}
 
-	services.globals.db.bump_database_version(12);
-	info!("Migration: 11 -> 12 finished");
 	Ok(())
 }
 
-async fn db_lt_13(services: &Services) -> Result<()> {
+async fn fix_server_default_push_rules(services: &Services) -> Result<()> {
 	for username in &services
 		.users
-		.list_local_users()
-		.map(ToOwned::to_owned)
+		.stream_local_users()
+		.ready_filter(|user| services.globals.user_is_local(user))
 		.collect::<Vec<OwnedUserId>>()
 		.await
 	{
@@ -398,11 +489,15 @@ async fn db_lt_13(services: &Services) -> Result<()> {
 			},
 		};
 
-		let mut account_data: PushRulesEvent = services
+		let Some(mut account_data) = services
 			.account_data
-			.get_global(&user, GlobalAccountDataEventType::PushRules)
+			.get_global::<PushRulesEvent>(&user, GlobalAccountDataEventType::PushRules)
 			.await
-			.expect("Username is invalid");
+			.ok()
+		else {
+			// Skip users with no push rules
+			continue;
+		};
 
 		let user_default_rules = Ruleset::server_default(&user);
 		account_data
@@ -421,8 +516,6 @@ async fn db_lt_13(services: &Services) -> Result<()> {
 			.await?;
 	}
 
-	services.globals.db.bump_database_version(13);
-	info!("Migration: 12 -> 13 finished");
 	Ok(())
 }
 
@@ -431,7 +524,6 @@ async fn fix_bad_double_separator_in_state_cache(services: &Services) -> Result<
 
 	let db = &services.db;
 	let roomuserid_joined = &db["roomuserid_joined"];
-	let _cork = db.cork_and_sync();
 
 	let mut iter_count: usize = 0;
 	roomuserid_joined
@@ -463,9 +555,6 @@ async fn fix_bad_double_separator_in_state_cache(services: &Services) -> Result<
 		})
 		.await;
 
-	db.db.sort()?;
-	db["global"].insert(b"fix_bad_double_separator_in_state_cache", []);
-
 	info!("Finished fixing");
 	Ok(())
 }
@@ -473,16 +562,7 @@ async fn fix_bad_double_separator_in_state_cache(services: &Services) -> Result<
 async fn retroactively_fix_bad_data_from_roomuserid_joined(services: &Services) -> Result<()> {
 	info!("Retroactively fixing bad data from broken roomuserid_joined");
 
-	let db = &services.db;
-	let _cork = db.cork_and_sync();
-
-	let room_ids = services
-		.rooms
-		.metadata
-		.iter_ids()
-		.map(ToOwned::to_owned)
-		.collect::<Vec<_>>()
-		.await;
+	let room_ids = services.rooms.metadata.iter_ids().collect::<Vec<_>>().await;
 
 	for room_id in &room_ids {
 		debug_info!("Fixing room {room_id}");
@@ -491,7 +571,6 @@ async fn retroactively_fix_bad_data_from_roomuserid_joined(services: &Services) 
 			.rooms
 			.state_cache
 			.room_members(room_id)
-			.map(ToOwned::to_owned)
 			.collect()
 			.await;
 
@@ -553,9 +632,6 @@ async fn retroactively_fix_bad_data_from_roomuserid_joined(services: &Services) 
 			.await;
 	}
 
-	db.db.sort()?;
-	db["global"].insert(b"retroactively_fix_bad_data_from_roomuserid_joined", []);
-
 	info!("Finished fixing");
 	Ok(())
 }
@@ -563,10 +639,7 @@ async fn retroactively_fix_bad_data_from_roomuserid_joined(services: &Services) 
 async fn fix_referencedevents_missing_sep(services: &Services) -> Result {
 	info!("Fixing missing record separator between room_id and event_id in referencedevents");
 
-	let db = &services.db;
-	let cork = db.cork_and_sync();
-
-	let referencedevents = db["referencedevents"].clone();
+	let referencedevents = services.db["referencedevents"].clone();
 
 	let totals: (usize, usize) = (0, 0);
 	let (total, fixed) = referencedevents
@@ -595,24 +668,17 @@ async fn fix_referencedevents_missing_sep(services: &Services) -> Result {
 		})
 		.await;
 
-	drop(cork);
 	info!(?total, ?fixed, "Fixed missing record separators in 'referencedevents'.");
-
-	db["global"].insert(b"fix_referencedevents_missing_sep", []);
-	db.db.sort()
+	Ok(())
 }
 
 async fn fix_readreceiptid_readreceipt_duplicates(services: &Services) -> Result {
-	use conduwuit::arrayvec::ArrayString;
-	use ruma::identifiers_validation::MAX_BYTES;
-
-	type ArrayId = ArrayString<MAX_BYTES>;
-	type Key<'a> = (&'a RoomId, u64, &'a UserId);
+	type ArrayId = String;
+	type Key = (OwnedRoomId, u64, OwnedUserId);
 
 	info!("Fixing undeleted entries in readreceiptid_readreceipt...");
 
 	let db = &services.db;
-	let cork = db.cork_and_sync();
 	let readreceiptid_readreceipt = db["readreceiptid_readreceipt"].clone();
 
 	let mut cur_room: Option<ArrayId> = None;
@@ -621,21 +687,11 @@ async fn fix_readreceiptid_readreceipt_duplicates(services: &Services) -> Result
 	readreceiptid_readreceipt
 		.keys()
 		.expect_ok()
-		.ready_for_each(|key: Key<'_>| {
-			let (room_id, _, user_id) = key;
-			let last_room = cur_room.replace(
-				room_id
-					.as_str()
-					.try_into()
-					.expect("invalid room_id in database"),
-			);
+		.ready_for_each(|key: Key| {
+			let (ref room_id, _, ref user_id) = key;
+			let last_room = cur_room.replace(room_id.as_str().into());
 
-			let last_user = cur_user.replace(
-				user_id
-					.as_str()
-					.try_into()
-					.expect("invalid user_id in database"),
-			);
+			let last_user = cur_user.replace(user_id.as_str().into());
 
 			let is_dup = cur_room == last_room && cur_user == last_user;
 			if is_dup {
@@ -647,17 +703,13 @@ async fn fix_readreceiptid_readreceipt_duplicates(services: &Services) -> Result
 		})
 		.await;
 
-	drop(cork);
 	info!(?total, ?fixed, "Fixed undeleted entries in readreceiptid_readreceipt.");
-
-	db["global"].insert(b"fix_readreceiptid_readreceipt_duplicates", []);
-	db.db.sort()
+	Ok(())
 }
 
-const FIXED_CORRUPT_MSC4133_FIELDS_MARKER: &[u8] = b"fix_corrupt_msc4133_fields";
 async fn fix_corrupt_msc4133_fields(services: &Services) -> Result {
-	// Due to an old bug, some conduwuit databases have `us.cloke.msc4175.tz` user
-	// profile fields with raw strings instead of quoted JSON ones.
+	// Due to an old bug, some conduwuit databases have `us.cloke.msc4175.tz`
+	// user profile fields with raw strings instead of quoted JSON ones.
 	// This migration fixes that.
 
 	use serde_json::{Value, from_slice};
@@ -666,7 +718,6 @@ async fn fix_corrupt_msc4133_fields(services: &Services) -> Result {
 	info!("Fixing corrupted `us.cloke.msc4175.tz` fields...");
 
 	let db = &services.db;
-	let cork = db.cork_and_sync();
 	let useridprofilekey_value = db["useridprofilekey_value"].clone();
 
 	let (total, fixed) = useridprofilekey_value
@@ -705,21 +756,15 @@ async fn fix_corrupt_msc4133_fields(services: &Services) -> Result {
 		)
 		.await?;
 
-	drop(cork);
 	info!(?total, ?fixed, "Fixed corrupted `us.cloke.msc4175.tz` fields.");
-
-	db["global"].insert(FIXED_CORRUPT_MSC4133_FIELDS_MARKER, []);
-	db.db.sort()?;
 	Ok(())
 }
 
-const POPULATED_USERROOMID_LEFTSTATE_TABLE_MARKER: &str = "populate_userroomid_leftstate_table";
 async fn populate_userroomid_leftstate_table(services: &Services) -> Result {
-	type KeyVal<'a> = (Key<'a>, Raw<Option<Pdu>>);
-	type Key<'a> = (&'a UserId, &'a RoomId);
+	type KeyVal = (Key, Raw<Option<Pdu>>);
+	type Key = (OwnedUserId, OwnedRoomId);
 
 	let db = &services.db;
-	let cork = db.cork_and_sync();
 	let userroomid_leftstate = db["userroomid_leftstate"].clone();
 
 	let (total, fixed, _) = userroomid_leftstate
@@ -731,16 +776,16 @@ async fn populate_userroomid_leftstate_table(services: &Services) -> Result {
 				usize,
 				HashMap<_, _>,
 			),
-			       ((user_id, room_id), state): KeyVal<'_>|
+			       ((user_id, room_id), state): KeyVal|
 			       -> Result<(usize, usize, HashMap<_, _>)> {
 				if state.deserialize().is_err() {
 					let latest_shortstatehash =
-						if let Some(shortstatehash) = shortstatehash_cache.get(room_id) {
+						if let Some(shortstatehash) = shortstatehash_cache.get(&room_id) {
 							*shortstatehash
 						} else if let Ok(shortstatehash) =
-							services.rooms.state.get_room_shortstatehash(room_id).await
+							services.rooms.state.get_room_shortstatehash(&room_id).await
 						{
-							shortstatehash_cache.insert(room_id.to_owned(), shortstatehash);
+							shortstatehash_cache.insert(room_id.clone(), shortstatehash);
 							shortstatehash
 						} else {
 							warn!(%room_id, %user_id, "room has no shortstatehash");
@@ -780,31 +825,25 @@ async fn populate_userroomid_leftstate_table(services: &Services) -> Result {
 		)
 		.await?;
 
-	drop(cork);
 	info!(?total, ?fixed, "Fixed entries in `userroomid_leftstate`.");
-
-	db["global"].insert(POPULATED_USERROOMID_LEFTSTATE_TABLE_MARKER, []);
-	db.db.sort()?;
 	Ok(())
 }
 
-const FIXED_LOCAL_INVITE_STATE_MARKER: &str = "fix_local_invite_state";
 async fn fix_local_invite_state(services: &Services) -> Result {
 	// Clean up the effects of !1249 by caching stripped state for invites
 
-	type KeyVal<'a> = (Key<'a>, Raw<Vec<AnyStrippedStateEvent>>);
-	type Key<'a> = (&'a UserId, &'a RoomId);
+	type KeyVal = (Key, Raw<Vec<AnyStrippedStateEvent>>);
+	type Key = (OwnedUserId, OwnedRoomId);
 
 	let db = &services.db;
-	let cork = db.cork_and_sync();
-	let userroomid_invitestate = services.db["userroomid_invitestate"].clone();
+	let userroomid_invitestate = db["userroomid_invitestate"].clone();
 
 	// for each user invited to a room
 	let fixed =  userroomid_invitestate.stream()
 		// if they're a local user on this homeserver
-		.try_filter(|((user_id, _), _): &KeyVal<'_>| ready(services.globals.user_is_local(user_id)))
-		.and_then(async |((user_id, room_id), stripped_state): KeyVal<'_>| Ok::<_,
-			conduwuit::Error>((user_id.to_owned(), room_id.to_owned(), stripped_state.deserialize
+		.try_filter(|((user_id, _), _): &KeyVal| ready(services.globals.user_is_local(user_id)))
+		.and_then(async |((user_id, room_id), stripped_state): KeyVal| Ok::<_,
+			Error>((user_id.clone(), room_id.clone(), stripped_state.deserialize
 		().unwrap_or_else(|e| {
 			trace!("Failed to deserialize: {:?}", stripped_state.json());
 			warn!(
@@ -812,7 +851,7 @@ async fn fix_local_invite_state(services: &Services) -> Result {
 				%room_id,
 				"Failed to deserialize stripped state for invite, removing from db: {e}"
 			);
-			userroomid_invitestate.del((user_id, room_id));
+			userroomid_invitestate.del((&user_id, &room_id));
 			vec![]
 		}))))
 		.try_fold(0_usize, async |mut fixed, (user_id, room_id, stripped_state)| {
@@ -825,7 +864,7 @@ async fn fix_local_invite_state(services: &Services) -> Result {
 				&& services.globals.user_is_local(&membership_event.sender) {
 
 				// build and save stripped state for their invite in the database
-				let stripped_state = services.rooms.state.summary_stripped(&membership_event, &room_id).await;
+				let stripped_state = services.rooms.state.summary_stripped(&membership_event, &room_id, &user_id, false).await;
 				userroomid_invitestate.put((&user_id, &room_id), Json(stripped_state));
 				fixed = fixed.saturating_add(1);
 			}
@@ -834,10 +873,350 @@ async fn fix_local_invite_state(services: &Services) -> Result {
 		})
 		.await?;
 
-	drop(cork);
 	info!(?fixed, "Fixed local invite state cache entries.");
+	Ok(())
+}
 
-	db["global"].insert(FIXED_LOCAL_INVITE_STATE_MARKER, []);
-	db.db.sort()?;
+async fn split_userid_password(services: &Services) -> Result {
+	// Split remote and deactivated users out from the `userid_password` table
+
+	let db = &services.db;
+	let userid_password = db["userid_password"].clone();
+	let remoteuserid_remoteuser = db["remoteuserid_remoteuser"].clone();
+	let userid_deactivated = db["userid_deactivated"].clone();
+
+	let remote_users = userid_password
+		.stream::<OwnedUserId, String>()
+		.ignore_err()
+		.fold(0_usize, async |mut remote_users, (user_id, hash)| {
+			if !services.globals.user_is_local(&user_id) {
+				assert!(hash.is_empty(), "non-empty hash {hash} for remote user {user_id}");
+
+				remoteuserid_remoteuser.insert(&user_id, "");
+				userid_password.remove(&user_id);
+				remote_users = remote_users.saturating_add(1);
+			} else if hash.is_empty() {
+				if !(services.appservice.is_user_id(&user_id)
+					|| user_id == services.globals.server_user)
+				{
+					info!("Marking {user_id} as deactivated");
+					userid_deactivated.insert(&user_id, "");
+				}
+			}
+
+			remote_users
+		})
+		.await;
+
+	info!(?remote_users, "Split userid_password.");
+
+	Ok(())
+}
+
+async fn obliterate_roomsynctoken_shortstatehash_with_extreme_prejudice(
+	services: &Services,
+) -> Result {
+	services.db.db.drop_column("roomsynctoken_shortstatehash")?;
+
+	info!("Cleared roomsynctoken_shortstatehash.");
+
+	Ok(())
+}
+
+#[tracing::instrument(name = "unembed_unsigned_info", skip_all)]
+async fn unembed_unsigned_info(
+	metadata: Arc<rooms::metadata::Service>,
+	timeline: Arc<rooms::timeline::Service>,
+) {
+	type Map = BTreeMap<String, Box<serde_json::value::RawValue>>;
+	info!(
+		"Starting background migration. This may take a long time, and may cause your server to \
+		 lag. Please avoid restarting until the migration is complete."
+	);
+
+	let start = Instant::now();
+	let mut total_migrated = 0_usize;
+	let mut all_rooms = metadata.iter_ids();
+	while let Some(room_id) = all_rooms.next().await {
+		info!("Migrating PDUs in {room_id}");
+		let mut pdus = std::pin::pin!(timeline.all_pdus(&room_id));
+		let mut migrated = 0_usize;
+		while let Some((_, pdu)) = pdus.next().await {
+			let mut pdu = pdu.clone();
+			let mut unsigned: Map = pdu
+				.unsigned()
+				.and_then(|u| from_raw_json_value::<Map, Error>(u).ok())
+				.unwrap_or_default();
+			unsigned.remove("age");
+			unsigned.remove("membership");
+			unsigned.remove("prev_content");
+			unsigned.remove("prev_sender");
+
+			if let Some(redacted_because) = unsigned
+				.remove("redacted_because")
+				.and_then(|r| from_raw_json_value::<Map, Error>(&r).ok())
+			{
+				match redacted_because
+					.get("event_id")
+					.and_then(|e| from_raw_json_value::<OwnedEventId, Error>(e).ok())
+				{
+					| None => {},
+					| Some(event_id) => {
+						unsigned.insert(
+							"org.continuwuity.redacted_by".to_owned(),
+							to_raw_value(event_id.as_str()).expect("str must be raw value"),
+						);
+					},
+				}
+			}
+			pdu.unsigned = Some(to_raw_value(&unsigned).expect("unsigned must be valid JSON"));
+			let pdu_id = timeline
+				.get_pdu_id(pdu.event_id())
+				.await
+				.expect("PDU must have an id");
+			timeline
+				.replace_pdu(&pdu_id, &to_canonical_object(pdu).expect("PDU must be valid JSON"))
+				.await
+				.expect("must be able to replace PDU after migrating unsigned data");
+			migrated = migrated.saturating_add(1);
+		}
+		total_migrated = total_migrated.saturating_add(migrated);
+		info!(elapsed=?start.elapsed(), "Migrated {migrated} PDUs in {room_id}");
+	}
+
+	info!(elapsed=?start.elapsed(), total_migrated_pdus=total_migrated, "Finished migration.");
+}
+
+async fn drop_server_signingkeys(services: &Services) -> Result<()> {
+	services.db.db.drop_column("server_signingkeys")?;
+
+	info!("Cleared server_signingkeys.");
+
+	Ok(())
+}
+
+const ROOMTS_UNTIL: &str = "populate_roomts_pduid_until";
+
+async fn populate_roomts_pduid(db: Arc<Database>, until: u64) {
+	#[derive(Deserialize)]
+	struct ExtractTs {
+		origin_server_ts: MilliSecondsSinceUnixEpoch,
+	}
+
+	info!("Starting background migration to index PDUs by timestamp.");
+	let start = Instant::now();
+	let roomts_pduid = db["roomts_pduid"].clone();
+
+	db["pduid_pdu"]
+		.raw_stream()
+		.ignore_err()
+		.ready_for_each(|(key, val)| {
+			let pdu_id = RawPduId::from(key);
+			if matches!(pdu_id.pdu_count(), PduCount::Normal(count) if count > until) {
+				return;
+			}
+			if let Ok(pdu) = serde_json::from_slice::<ExtractTs>(val) {
+				roomts_pduid
+					.insert(&rooms::timeline::roomts_key(&pdu_id, pdu.origin_server_ts), []);
+			}
+		})
+		.await;
+
+	db["global"].insert(rooms::timeline::TIMESTAMP_INDEX_MIGRATION, []);
+	db["global"].remove(ROOMTS_UNTIL);
+	info!(elapsed = ?start.elapsed(), "Finished indexing PDUs by timestamp.");
+}
+
+async fn fix_oauth_scope_names(services: &Services) -> Result {
+	let db = &services.db;
+	let userdeviceid_oauthsessioninfo = db["userdeviceid_oauthsessioninfo"].clone();
+
+	userdeviceid_oauthsessioninfo
+		.stream::<(OwnedUserId, OwnedDeviceId), Value>()
+		.ignore_err()
+		.for_each(async |((user_id, device_id), mut session_info)| {
+			let map = session_info.as_object_mut().unwrap();
+			let scopes = map.get_mut("scopes").unwrap().as_array_mut().unwrap();
+
+			if let Some(old_scope_index) = scopes
+				.iter()
+				.position(|value| *value == Value::String("ClientApi".to_owned()))
+			{
+				scopes[old_scope_index] =
+					Value::String(OAuthClientScope::ApiFullAccess.to_string());
+			}
+
+			userdeviceid_oauthsessioninfo.put((user_id, device_id), Json(session_info));
+		})
+		.await;
+
+	info!("Fixed OAuth session scope names");
+
+	Ok(())
+}
+
+#[tracing::instrument(skip_all)]
+async fn remove_unknown_extremities(services: &Services) -> Result {
+	services.db["roomid_pduleaves"]
+		.keys()
+		.ignore_err()
+		.for_each_concurrent(
+			automatic_width(),
+			|(room_id, event_id): (OwnedRoomId, OwnedEventId)| async move {
+				if !services.rooms.timeline.pdu_exists(&event_id).await {
+					info!("Removing unknown extremity in {room_id}: {event_id}");
+					services
+						.rooms
+						.state
+						.remove_forward_extremity(&room_id, &event_id);
+				} else if !services
+					.rooms
+					.pdu_metadata
+					.is_event_accepted(&event_id)
+					.await
+				{
+					info!("Removing failed extremity in {room_id}: {event_id}");
+					services
+						.rooms
+						.state
+						.remove_forward_extremity(&room_id, &event_id);
+				}
+			},
+		)
+		.await;
+	Ok(())
+}
+
+async fn remove_replaced_account_data(services: &Services) -> Result {
+	type Key = (Option<OwnedRoomId>, OwnedUserId, u64, String);
+	type Latest = (Ignore, Ignore, u64, Ignore);
+
+	let entries = services.db["roomuserdataid_accountdata"].clone();
+	let latest_of_type = services.db["roomusertype_roomuserdataid"].clone();
+
+	let keys: Vec<Key> = entries.keys().ignore_err().collect().await;
+	let mut removed: usize = 0;
+	for (room_id, user_id, count, event_type) in &keys {
+		let latest = latest_of_type
+			.qry(&(room_id, user_id, event_type))
+			.await
+			.deserialized::<Latest>();
+
+		if latest.is_ok_and(|(_, _, latest, _)| latest != *count) {
+			entries.del((room_id, user_id, count, event_type));
+			removed = removed.saturating_add(1);
+		}
+	}
+
+	info!(
+		total = keys.len(),
+		?removed,
+		"Removed replaced entries in 'roomuserdataid_accountdata'."
+	);
+	Ok(())
+}
+
+#[tracing::instrument(skip_all)]
+async fn consistency_check_extremity_tracker(services: &Services) -> Result {
+	let mut rooms = services.rooms.metadata.iter_ids();
+
+	// For every room the server is a member of,
+	while let Some(room_id) = rooms.next().await {
+		// If this room has no extremities, re-calculate
+		let extremity_count = services
+			.rooms
+			.state
+			.get_forward_extremities(&room_id)
+			.count()
+			.await;
+
+		if extremity_count == 0 {
+			warn!(
+				"Room {room_id} is missing extremity information, recalculating. This may take \
+				 a long time if this room is old."
+			);
+			let epoch_ts = services
+				.rooms
+				.timeline
+				.first_pdu_in_room(&room_id)
+				.await
+				.map_or_default(|e| e.origin_server_ts().0);
+			services
+				.rooms
+				.timeline
+				.pdus(&room_id, Some(PduCount::Normal(0)))
+				.ignore_err()
+				.for_each(|(_, pdu)| {
+					let room_id = &room_id;
+					async move {
+						if pdu.origin_server_ts < epoch_ts {
+							return;
+						}
+						if !services
+							.rooms
+							.pdu_metadata
+							.is_event_accepted(pdu.event_id())
+							.await
+						{
+							return;
+						}
+						services
+							.rooms
+							.timeline
+							.progress_extremities(&pdu)
+							.await
+							.inspect_err(|e| {
+								error!("Failed to progress extremities in {room_id}: {e:?}");
+							})
+							.ok();
+					}
+				})
+				.await;
+		} else if extremity_count > 20 {
+			warn!(
+				%extremity_count,
+				"Room {room_id} has an abnormal number of forward extremities, retaining latest 20"
+			);
+			let mut thinned = services
+				.rooms
+				.state
+				.get_forward_extremities(&room_id)
+				.wide_filter_map(|event_id| {
+					let room_id = &room_id;
+					async move {
+						let Ok(pdu) =
+							services.rooms.timeline.get_non_outlier_pdu(&event_id).await
+						else {
+							services
+								.rooms
+								.state
+								.remove_forward_extremity(room_id, &event_id);
+							return None;
+						};
+						Some(pdu)
+					}
+				})
+				.collect::<Vec<_>>()
+				.await;
+			thinned.sort_by_key(|pdu| {
+				(
+					i64::from(pdu.depth).saturating_mul(-1),
+					i64::from(pdu.origin_server_ts).saturating_mul(-1),
+				)
+			});
+			thinned
+				.into_iter()
+				.stream()
+				.skip(20)
+				.ready_for_each(move |pdu| {
+					services
+						.rooms
+						.state
+						.remove_forward_extremity(&room_id, pdu.event_id());
+				})
+				.await;
+		}
+	}
+
 	Ok(())
 }

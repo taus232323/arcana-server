@@ -20,7 +20,7 @@ update:
 	git pull
 	$(MATRIX_COMPOSE) pull
 	$(MATRIX_COMPOSE) up -d
-	$(MATRIX_COMPOSE) logs -f
+	$(MATRIX_COMPOSE) logs -f --tail=100
 
 up:
 	$(MATRIX_COMPOSE) up -d
@@ -30,10 +30,10 @@ down:
 
 restart:
 	$(MATRIX_COMPOSE) up -d
-	$(MATRIX_COMPOSE) logs -f
+	$(MATRIX_COMPOSE) logs -f --tail=100
 
 logs:
-	$(MATRIX_COMPOSE) logs -f
+	$(MATRIX_COMPOSE) logs -f --tail=300
 
 ps:
 	$(MATRIX_COMPOSE) ps

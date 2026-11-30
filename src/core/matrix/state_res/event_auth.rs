@@ -1,36 +1,35 @@
-use std::{borrow::Borrow, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 use futures::{
 	Future,
 	future::{OptionFuture, join, join3},
 };
 use ruma::{
-	Int, OwnedUserId, RoomVersionId, UserId,
+	AnyKeyName, CanonicalJsonObject, Int, OwnedUserId, RoomVersionId, SigningKeyId, UserId,
 	events::room::{
-		create::RoomCreateEventContent,
 		join_rules::{JoinRule, RoomJoinRulesEventContent},
-		member::{MembershipState, ThirdPartyInvite},
-		power_levels::RoomPowerLevelsEventContent,
-		third_party_invite::RoomThirdPartyInviteEventContent,
+		member::MembershipState,
+		power_levels::{RoomPowerLevelsEventContent, UserPowerLevel},
+		third_party_invite::PublicKey,
 	},
 	int,
-	serde::{Base64, Raw},
+	room_version_rules::{RoomIdFormatVersion, RoomVersionRules},
+	serde::{Raw, base64, base64::Standard},
+	signatures,
+	signatures::to_canonical_json_string_for_signing,
+	third_party_invite::IdentityServerBase64PublicKey,
 };
-use serde::{
-	Deserialize,
-	de::{Error as _, IgnoredAny},
-};
+use serde::{Deserialize, Serialize};
 use serde_json::{from_str as from_json_str, value::RawValue as RawJsonValue};
 
 use super::{
 	Error, Event, Result, StateEventType, StateKey, TimelineEventType,
 	power_levels::{
-		deserialize_power_levels, deserialize_power_levels_content_fields,
-		deserialize_power_levels_content_invite, deserialize_power_levels_content_redact,
+		deserialize_power_levels, deserialize_power_levels_content_invite,
+		deserialize_power_levels_content_redact,
 	},
-	room_version::RoomVersion,
 };
-use crate::{debug, error, trace, warn};
+use crate::{debug, err, error, trace, warn};
 
 // FIXME: field extracting could be bundled for `content`
 #[derive(Deserialize)]
@@ -47,10 +46,44 @@ struct RoomMemberContentFields {
 #[derive(Deserialize)]
 struct RoomCreateContentFields {
 	room_version: Option<Raw<RoomVersionId>>,
-	creator: Option<Raw<IgnoredAny>>,
+	creator: Option<Raw<OwnedUserId>>,
 	additional_creators: Option<Vec<Raw<OwnedUserId>>>,
 	#[serde(rename = "m.federate", default = "ruma::serde::default_true")]
 	federate: bool,
+}
+
+// Workaround for https://github.com/matrix-org/matrix-spec/issues/2471
+#[derive(Deserialize, Debug)]
+struct RoomThirdPartyInviteContentFields {
+	public_key: Option<IdentityServerBase64PublicKey>,
+	public_keys: Option<Vec<PublicKey>>,
+}
+
+// same here sort of (maintainers see https://forgejo.ellis.link/continuwuation/continuwuity-sec/issues/41)
+#[derive(Deserialize, Debug)]
+struct MemberThirdPartyInviteSignedContent {
+	signed: ThirdPartyInviteSignedObject,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct ThirdPartyInviteSignedObject(CanonicalJsonObject);
+
+impl ThirdPartyInviteSignedObject {
+	#[inline]
+	fn mxid(&self) -> Option<OwnedUserId> {
+		self.0
+			.get("mxid")?
+			.as_str()
+			.and_then(|raw| UserId::parse(raw).ok())
+	}
+
+	#[inline]
+	fn token(&self) -> Option<&str> { self.0.get("token")?.as_str() }
+
+	#[inline]
+	fn signatures(&self) -> Option<CanonicalJsonObject> {
+		self.0.get("signatures")?.as_object().map(ToOwned::to_owned)
+	}
 }
 
 /// For the given event `kind` what are the relevant auth events that are needed
@@ -65,13 +98,13 @@ pub fn auth_types_for_event(
 	sender: &UserId,
 	state_key: Option<&str>,
 	content: &RawJsonValue,
-	room_version: &RoomVersion,
-) -> serde_json::Result<Vec<(StateEventType, StateKey)>> {
+	room_version: &RoomVersionRules,
+) -> crate::Result<Vec<(StateEventType, StateKey)>> {
 	if kind == &TimelineEventType::RoomCreate {
 		return Ok(vec![]);
 	}
 
-	let mut auth_types = if room_version.room_ids_as_hashes {
+	let mut auth_types = if room_version.room_id_format == RoomIdFormatVersion::V2 {
 		vec![
 			(StateEventType::RoomPowerLevels, StateKey::new()),
 			(StateEventType::RoomMember, sender.as_str().into()),
@@ -86,9 +119,10 @@ pub fn auth_types_for_event(
 
 	if kind == &TimelineEventType::RoomMember {
 		#[derive(Deserialize)]
+		#[allow(unused)]
 		struct RoomMemberContentFields {
 			membership: Option<Raw<MembershipState>>,
-			third_party_invite: Option<Raw<ThirdPartyInvite>>,
+			third_party_invite: Option<Raw<MemberThirdPartyInviteSignedContent>>,
 			join_authorised_via_users_server: Option<Raw<OwnedUserId>>,
 		}
 
@@ -122,8 +156,17 @@ pub fn auth_types_for_event(
 
 				if membership == MembershipState::Invite {
 					if let Some(Ok(t_id)) = content.third_party_invite.map(|t| t.deserialize()) {
-						let key =
-							(StateEventType::RoomThirdPartyInvite, t_id.signed.token.into());
+						let key = (
+							StateEventType::RoomThirdPartyInvite,
+							t_id.signed
+								.token()
+								.ok_or_else(|| {
+									err!(Request(BadJson(
+										"Third party invite content missing a token"
+									)))
+								})?
+								.into(),
+						);
 						if !auth_types.contains(&key) {
 							auth_types.push(key);
 						}
@@ -134,6 +177,31 @@ pub fn auth_types_for_event(
 	}
 
 	Ok(auth_types)
+}
+
+fn get_user_power_level(
+	room_version_rules: &RoomVersionRules,
+	creator: &UserId,
+	additional_creators: &[Raw<OwnedUserId>],
+	power_levels: Option<&RoomPowerLevelsEventContent>,
+	user_id: &UserId,
+) -> UserPowerLevel {
+	if room_version_rules
+		.authorization
+		.explicitly_privilege_room_creators
+		&& (user_id == creator
+			|| additional_creators
+				.iter()
+				.any(|c| c.deserialize().ok() == Some(user_id.to_owned())))
+	{
+		return UserPowerLevel::Infinite;
+	}
+
+	if let Some(pls) = power_levels {
+		UserPowerLevel::Int(pls.users.get(user_id).copied().unwrap_or(pls.users_default))
+	} else {
+		UserPowerLevel::Int(if user_id == creator { int!(100) } else { int!(0) })
+	}
 }
 
 /// Authenticate the incoming `event`.
@@ -155,14 +223,13 @@ pub fn auth_types_for_event(
 )]
 #[allow(clippy::suspicious_operation_groupings)]
 pub async fn auth_check<E, F, Fut>(
-	room_version: &RoomVersion,
+	room_version: &RoomVersionRules,
 	incoming_event: &E,
-	current_third_party_invite: Option<&E>,
 	fetch_state: F,
 	create_event: &E,
 ) -> Result<bool, Error>
 where
-	F: Fn(&StateEventType, &str) -> Fut + Send,
+	F: Fn(&StateEventType, &str) -> Fut + Send + Copy,
 	Fut: Future<Output = Option<E>> + Send,
 	E: Event + Send + Sync,
 	for<'a> &'a E: Event + Send,
@@ -173,9 +240,11 @@ where
 		"auth_check beginning"
 	);
 
-	// [synapse] check that all the events are in the same room as `incoming_event`
+	// [synapse] check that all the events are in the same room as
+	// `incoming_event`
 
-	// [synapse] do_sig_check check the event has valid signatures for member events
+	// [synapse] do_sig_check check the event has valid signatures for member
+	// events
 
 	let sender = incoming_event.sender();
 
@@ -191,7 +260,8 @@ where
 			return Ok(false);
 		}
 
-		// If the domain of the room_id does not match the domain of the sender, reject
+		// If the domain of the room_id does not match the domain of the sender,
+		// reject
 		if incoming_event.room_id().is_some() {
 			let Some(room_id_server_name) = incoming_event.room_id().unwrap().server_name()
 			else {
@@ -208,7 +278,8 @@ where
 			}
 		}
 
-		// If content.room_version is present and is not a recognized version, reject
+		// If content.room_version is present and is not a recognized version,
+		// reject
 		let content: RoomCreateContentFields = from_json_str(incoming_event.content().get())?;
 		if content
 			.room_version
@@ -218,13 +289,17 @@ where
 			return Ok(false);
 		}
 
-		if room_version.room_ids_as_hashes && incoming_event.room_id().is_some() {
+		if room_version.room_id_format == RoomIdFormatVersion::V2
+			&& incoming_event.room_id().is_some()
+		{
 			warn!("room create event incorrectly claims to have a room ID when it should not");
 			return Ok(false);
 		}
 
-		if !room_version.use_room_create_sender
-			&& !room_version.explicitly_privilege_room_creators
+		if !room_version.authorization.use_room_create_sender
+			&& !room_version
+				.authorization
+				.explicitly_privilege_room_creators
 		{
 			// If content has no creator field, reject
 			if content.creator.is_none() {
@@ -300,17 +375,17 @@ where
 		return Ok(false);
 	}
 
-	// If the create event is referenced in the event's auth events, and this is a
-	// v12 room, reject
+	// If the create event is referenced in the event's auth events, and this is
+	// a v12 room, reject
 	let claims_create_event = incoming_event
 		.auth_events()
 		.any(|id| id == room_create_event.event_id());
-	if room_version.room_ids_as_hashes && claims_create_event {
+	if room_version.room_id_format == RoomIdFormatVersion::V2 && claims_create_event {
 		warn!("event incorrectly references m.room.create event in auth events");
 		return Ok(false);
-	} else if !room_version.room_ids_as_hashes && !claims_create_event {
-		// If the create event is not referenced in the event's auth events, and this is
-		// a v11 room, reject
+	} else if !(room_version.room_id_format == RoomIdFormatVersion::V2) && !claims_create_event {
+		// If the create event is not referenced in the event's auth events, and
+		// this is a v11 room, reject
 		warn!(
 			missing = %room_create_event.event_id(),
 			"event incorrectly did not reference an m.room.create in its auth events"
@@ -332,8 +407,7 @@ where
 	// If the create event content has the field m.federate set to false and the
 	// sender domain of the event does not match the sender domain of the create
 	// event, reject.
-	if !room_version.room_ids_as_hashes
-		&& !room_create_content.federate
+	if !room_create_content.federate
 		&& room_create_event.sender().server_name() != incoming_event.sender().server_name()
 	{
 		warn!(
@@ -345,9 +419,9 @@ where
 	}
 
 	// Only in some room versions 6 and below
-	if room_version.special_case_aliases_auth {
+	if room_version.authorization.special_case_room_aliases {
 		// 4. If type is m.room.aliases
-		if *incoming_event.event_type() == TimelineEventType::RoomAliases {
+		if *incoming_event.event_type() == TimelineEventType::from("m.room.aliases") {
 			debug!("starting m.room.aliases check");
 
 			// If sender's domain doesn't matches state_key, reject
@@ -415,13 +489,15 @@ where
 			sender,
 			sender_member_event.as_ref(),
 			incoming_event,
-			current_third_party_invite,
+			fetch_state,
 			power_levels_event.as_ref(),
 			join_rules_event.as_ref(),
 			user_for_join_auth.as_deref(),
 			&user_for_join_auth_membership,
 			&room_create_event,
-		)? {
+		)
+		.await?
+		{
 			return Ok(false);
 		}
 
@@ -474,66 +550,43 @@ where
 		return Ok(false);
 	}
 
-	// If type is m.room.third_party_invite
-	let mut sender_power_level = match &power_levels_event {
-		| Some(pl) => {
-			let content =
-				deserialize_power_levels_content_fields(pl.content().get(), room_version)?;
-			match content.get_user_power(sender) {
-				| Some(level) => *level,
-				| _ => content.users_default,
-			}
-		},
-		| _ => {
-			// If no power level event found the creator gets 100 everyone else gets 0
-			let is_creator = if room_version.use_room_create_sender {
-				room_create_event.sender() == sender
-			} else {
-				#[allow(deprecated)]
-				from_json_str::<RoomCreateEventContent>(room_create_event.content().get())
-					.is_ok_and(|create| create.creator.unwrap() == *sender)
-			};
-
-			if is_creator { int!(100) } else { int!(0) }
-		},
+	let creator = if room_version.authorization.use_room_create_sender {
+		room_create_event.sender().to_owned()
+	} else {
+		room_create_content
+			.creator
+			.clone()
+			.ok_or_else(|| {
+				Error::InvalidPdu("Missing creator field in m.room.create event".to_owned())
+			})?
+			.deserialize()?
 	};
-	if room_version.explicitly_privilege_room_creators {
-		// If the user sent the create event, or is listed in additional_creators, just
-		// give them Int::MAX
-		if sender == room_create_event.sender()
-			|| room_create_content
-				.additional_creators
-				.as_ref()
-				.is_some_and(|creators| {
-					creators
-						.iter()
-						.any(|c| c.deserialize().is_ok_and(|c| c == *sender))
-				}) {
-			trace!("privileging room creator or additional creator");
-			// This user is the room creator or an additional creator, give them max power
-			// level
-			sender_power_level = Int::MAX;
-		}
-	}
+	let power_levels: Option<RoomPowerLevelsEventContent> = power_levels_event
+		.as_ref()
+		.map(|pl| from_json_str(pl.content().get()))
+		.transpose()?;
+	let effective_power_levels = power_levels
+		.clone()
+		.unwrap_or_else(|| RoomPowerLevelsEventContent::new(&room_version.authorization));
+	let sender_power_level = get_user_power_level(
+		room_version,
+		&creator,
+		room_create_content
+			.additional_creators
+			.as_deref()
+			.unwrap_or_default(),
+		power_levels.as_ref(),
+		sender,
+	);
 
 	// Allow if and only if sender's current power level is greater than
 	// or equal to the invite level
 	if *incoming_event.event_type() == TimelineEventType::RoomThirdPartyInvite {
-		let invite_level = match &power_levels_event {
-			| Some(power_levels) =>
-				deserialize_power_levels_content_invite(
-					power_levels.content().get(),
-					room_version,
-				)?
-				.invite,
-			| None => int!(0),
-		};
-
-		if sender_power_level < invite_level {
+		if sender_power_level < effective_power_levels.invite {
 			warn!(
 				%sender,
-				has=%sender_power_level,
-				required=%invite_level,
+				has=?sender_power_level,
+				required=%effective_power_levels.invite,
 				"sender cannot send invites in this room"
 			);
 			return Ok(false);
@@ -543,9 +596,9 @@ where
 		return Ok(true);
 	}
 
-	// If the event type's required power level is greater than the sender's power
-	// level, reject If the event has a state_key that starts with an @ and does
-	// not match the sender, reject.
+	// If the event type's required power level is greater than the sender's
+	// power level, reject If the event has a state_key that starts with an @
+	// and does not match the sender, reject.
 	if !can_send_event(incoming_event, power_levels_event.as_ref(), sender_power_level) {
 		warn!(
 			%sender,
@@ -559,7 +612,10 @@ where
 	if *incoming_event.event_type() == TimelineEventType::RoomPowerLevels {
 		debug!("starting m.room.power_levels check");
 		let mut creators = BTreeSet::new();
-		if room_version.explicitly_privilege_room_creators {
+		if room_version
+			.authorization
+			.explicitly_privilege_room_creators
+		{
 			creators.insert(create_event.sender().to_owned());
 			for creator in room_create_content.additional_creators.iter().flatten() {
 				creators.insert(creator.deserialize()?);
@@ -585,15 +641,15 @@ where
 		debug!("m.room.power_levels event allowed");
 	}
 
-	// Room version 3: Redaction events are always accepted (provided the event is
-	// allowed by `events` and `events_default` in the power levels). However,
-	// servers should not apply or send redaction's to clients until both the
-	// redaction event and original event have been seen, and are valid. Servers
-	// should only apply redaction's to events where the sender's domains match, or
-	// the sender of the redaction has the appropriate permissions per the
-	// power levels.
+	// Room version 3: Redaction events are always accepted (provided the event
+	// is allowed by `events` and `events_default` in the power levels).
+	// However, servers should not apply or send redaction's to clients until
+	// both the redaction event and original event have been seen, and are
+	// valid. Servers should only apply redaction's to events where the
+	// sender's domains match, or the sender of the redaction has the
+	// appropriate permissions per the power levels.
 
-	if room_version.extra_redaction_checks
+	if room_version.authorization.special_case_room_redaction
 		&& *incoming_event.event_type() == TimelineEventType::RoomRedaction
 	{
 		let redact_level = match power_levels_event {
@@ -605,7 +661,7 @@ where
 		if !check_redaction(room_version, incoming_event, sender_power_level, redact_level)? {
 			warn!(
 				%sender,
-				%sender_power_level,
+				?sender_power_level,
 				%redact_level,
 				"redaction event was not allowed"
 			);
@@ -615,34 +671,6 @@ where
 
 	debug!("allowing event passed all checks");
 	Ok(true)
-}
-
-fn is_creator<EV>(
-	v: &RoomVersion,
-	c: &BTreeSet<OwnedUserId>,
-	ce: &EV,
-	user_id: &UserId,
-	have_pls: bool,
-) -> bool
-where
-	EV: Event + Send + Sync,
-{
-	if v.explicitly_privilege_room_creators {
-		c.contains(user_id)
-	} else if v.use_room_create_sender && !have_pls {
-		ce.sender() == user_id
-	} else if !have_pls {
-		#[allow(deprecated)]
-		let creator = from_json_str::<RoomCreateEventContent>(ce.content().get())
-			.unwrap()
-			.creator
-			.ok_or_else(|| serde_json::Error::missing_field("creator"))
-			.unwrap();
-
-		creator == user_id
-	} else {
-		false
-	}
 }
 
 // TODO deserializing the member, power, join_rules event contents is done in
@@ -658,14 +686,14 @@ where
 /// event and the current State.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::cognitive_complexity)]
-fn valid_membership_change<E>(
-	room_version: &RoomVersion,
+async fn valid_membership_change<E, F, Fut>(
+	room_version: &RoomVersionRules,
 	target_user: &UserId,
 	target_user_membership_event: Option<&E>,
 	sender: &UserId,
 	sender_membership_event: Option<&E>,
 	current_event: &E,
-	current_third_party_invite: Option<&E>,
+	fetch_state: F,
 	power_levels_event: Option<&E>,
 	join_rules_event: Option<&E>,
 	user_for_join_auth: Option<&UserId>,
@@ -674,13 +702,26 @@ fn valid_membership_change<E>(
 ) -> Result<bool>
 where
 	E: Event + Send + Sync,
+	F: Fn(&StateEventType, &str) -> Fut + Send + Copy,
+	Fut: Future<Output = Option<E>> + Send,
 	for<'a> &'a E: Event + Send,
 {
 	#[derive(Deserialize)]
 	struct GetThirdPartyInvite {
-		third_party_invite: Option<Raw<ThirdPartyInvite>>,
+		third_party_invite: Option<Raw<MemberThirdPartyInviteSignedContent>>,
 	}
 	let create_content = from_json_str::<RoomCreateContentFields>(create_room.content().get())?;
+	let creator = if room_version.authorization.use_room_create_sender {
+		create_room.sender().to_owned()
+	} else {
+		create_content
+			.creator
+			.clone()
+			.ok_or_else(|| {
+				Error::InvalidPdu("Missing creator field in m.room.create event".to_owned())
+			})?
+			.deserialize()?
+	};
 	let content = current_event.content();
 
 	let target_membership = from_json_str::<GetMembership>(content.get())?.membership;
@@ -698,41 +739,33 @@ where
 		| None => MembershipState::Leave,
 	};
 
-	let power_levels: RoomPowerLevelsEventContent = match &power_levels_event {
-		| Some(ev) => from_json_str(ev.content().get())?,
-		| None => RoomPowerLevelsEventContent::default(),
-	};
+	let power_levels: Option<RoomPowerLevelsEventContent> = power_levels_event
+		.map(|ev| from_json_str(ev.content().get()))
+		.transpose()?;
+	let effective_power_levels: RoomPowerLevelsEventContent = power_levels
+		.clone()
+		.unwrap_or_else(|| RoomPowerLevelsEventContent::new(&room_version.authorization));
 
-	let mut sender_power = power_levels
-		.users
-		.get(sender)
-		.or_else(|| sender_is_joined.then_some(&power_levels.users_default));
-
-	let mut target_power = power_levels.users.get(target_user).or_else(|| {
-		(target_membership == MembershipState::Join).then_some(&power_levels.users_default)
-	});
-
-	let mut creators = BTreeSet::new();
-	creators.insert(create_room.sender().to_owned());
-	if room_version.explicitly_privilege_room_creators {
-		// Explicitly privilege room creators
-		// If the sender sent the create event, or in additional_creators, give them
-		// Int::MAX. Same case for target.
-		if let Some(additional_creators) = &create_content.additional_creators {
-			for c in additional_creators {
-				if let Ok(c) = c.deserialize() {
-					creators.insert(c);
-				}
-			}
-		}
-		if creators.contains(sender) {
-			sender_power = Some(&Int::MAX);
-		}
-		if creators.contains(target_user) {
-			target_power = Some(&Int::MAX);
-		}
-	}
-	trace!(?creators, "creators for room");
+	let sender_power = get_user_power_level(
+		room_version,
+		&creator,
+		create_content
+			.additional_creators
+			.as_deref()
+			.unwrap_or_default(),
+		power_levels.as_ref(),
+		sender,
+	);
+	let target_power = get_user_power_level(
+		room_version,
+		&creator,
+		create_content
+			.additional_creators
+			.as_deref()
+			.unwrap_or_default(),
+		power_levels.as_ref(),
+		target_user,
+	);
 
 	let join_rules = if let Some(jr) = &join_rules_event {
 		from_json_str::<RoomJoinRulesEventContent>(jr.content().get())?.join_rule
@@ -752,79 +785,45 @@ where
 			let invite =
 				deserialize_power_levels_content_invite(pl.content().get(), room_version)?.invite;
 
-			let content =
-				deserialize_power_levels_content_fields(pl.content().get(), room_version)?;
-			let user_pl = match content.get_user_power(user_for_join_auth) {
-				| Some(level) => *level,
-				| _ => content.users_default,
-			};
+			let user_pl = get_user_power_level(
+				room_version,
+				&creator,
+				create_content
+					.additional_creators
+					.as_deref()
+					.unwrap_or_default(),
+				power_levels.as_ref(),
+				user_for_join_auth,
+			);
 
 			(user_pl, invite)
 		} else {
-			(int!(0), int!(0))
+			(UserPowerLevel::Int(int!(0)), int!(0))
 		};
 		let user_joined = user_for_join_auth_membership == &MembershipState::Join;
-		let okay_power = is_creator(
-			room_version,
-			&creators,
-			create_room,
-			user_for_join_auth,
-			power_levels_event.as_ref().is_some(),
-		) || auth_user_pl >= invite_level;
-		trace!(
-			%auth_user_pl,
-			%auth_user_pl,
-			%invite_level,
-			%user_joined,
-			%okay_power,
-			passing=%(user_joined && okay_power),
-			"user for join auth is valid check details"
-		);
+		let okay_power = auth_user_pl >= invite_level;
 		user_joined && okay_power
 	} else {
 		// No auth user was given
 		trace!("No auth user given for join auth");
 		false
 	};
-	let sender_creator = is_creator(
-		room_version,
-		&creators,
-		create_room,
-		sender,
-		power_levels_event.as_ref().is_some(),
-	);
-	let target_creator = is_creator(
-		room_version,
-		&creators,
-		create_room,
-		target_user,
-		power_levels_event.as_ref().is_some(),
-	);
 
 	Ok(match target_membership {
 		| MembershipState::Join => {
 			trace!("starting target_membership=join check");
-			// 1. If the only previous event is an m.room.create and the state_key is the
-			//    creator,
+			// 1. If the only previous event is an m.room.create and the
+			//    state_key is the creator,
 			// allow
 			let mut prev_events = current_event.prev_events();
 
 			let prev_event_is_create_event = prev_events
 				.next()
-				.is_some_and(|event_id| event_id.borrow() == create_room.event_id().borrow());
+				.is_some_and(|event_id| event_id == create_room.event_id());
 			let no_more_prev_events = prev_events.next().is_none();
 
 			if prev_event_is_create_event && no_more_prev_events {
-				trace!(
-					%sender,
-					target_user = %target_user,
-					?sender_creator,
-					?target_creator,
-					"checking if sender is a room creator for initial membership event"
-				);
-				let is_creator = sender_creator && target_creator;
-
-				if is_creator {
+				if sender == creator {
 					debug!("sender is room creator, allowing join");
 					return Ok(true);
 				}
@@ -865,7 +864,7 @@ where
 							trace!(sender=%sender, "sender is invited to room, allowing join");
 							true
 						},
-					| JoinRule::Knock if !room_version.allow_knocking => {
+					| JoinRule::Knock if !room_version.authorization.knocking => {
 						warn!("Join rule is knock but room version does not allow knocking");
 						false
 					},
@@ -882,7 +881,8 @@ where
 							trace!(sender=%sender, "sender is invited or already joined to room, allowing join");
 							true
 						},
-					| JoinRule::KnockRestricted(_) if !room_version.knock_restricted_join_rule =>
+					| JoinRule::KnockRestricted(_)
+						if !room_version.authorization.knock_restricted_join_rule =>
 					{
 						warn!(
 							"Join rule is knock_restricted but room version does not support it"
@@ -950,22 +950,18 @@ where
 		| MembershipState::Invite => {
 			// If content has third_party_invite key
 			trace!("starting target_membership=invite check");
-			match third_party_invite.and_then(|i| i.deserialize().ok()) {
-				| Some(tp_id) =>
+			match third_party_invite {
+				| Some(raw_tp_id) =>
 					if target_user_current_membership == MembershipState::Ban {
 						warn!(?target_user_membership_event_id, "Can't invite banned user");
 						false
 					} else {
-						let allow = verify_third_party_invite(
-							Some(target_user),
-							sender,
-							&tp_id,
-							current_third_party_invite,
-						);
-						if !allow {
-							warn!("Third party invite invalid");
-						}
-						allow
+						let Ok(tp_id) = raw_tp_id.deserialize() else {
+							warn!("Invite third party content is invalid");
+							return Ok(false);
+						};
+						verify_third_party_invite(Some(target_user), sender, &tp_id, fetch_state)
+							.await
 					},
 				| _ =>
 					if !sender_is_joined {
@@ -987,68 +983,34 @@ where
 						);
 						false
 					} else {
-						let allow = sender_creator
-							|| sender_power
-								.filter(|&p| p >= &power_levels.invite)
-								.is_some();
+						let allow = sender_power >= effective_power_levels.invite;
 						if !allow {
 							warn!(
 								%sender,
 								has=?sender_power,
-								required=?power_levels.invite,
+								required=?effective_power_levels.invite,
 								"sender does not have enough power to produce invites",
 							);
+						} else {
+							trace!(
+								%sender,
+								?sender_membership_event_id,
+								?sender_membership,
+								?target_user_membership_event_id,
+								?target_user_current_membership,
+								sender_pl=?sender_power,
+								required_pl=?effective_power_levels.invite,
+								"allowing invite"
+							);
 						}
-						trace!(
-							%sender,
-							?sender_membership_event_id,
-							?sender_membership,
-							?target_user_membership_event_id,
-							?target_user_current_membership,
-							sender_pl=?sender_power,
-							required_pl=?power_levels.invite,
-							"allowing invite"
-						);
 						allow
 					},
 			}
 		},
 		| MembershipState::Leave => {
-			let can_unban = if target_user_current_membership == MembershipState::Ban {
-				sender_creator || sender_power.filter(|&p| p >= &power_levels.ban).is_some()
-			} else {
-				true
-			};
-			let can_kick = if !matches!(
-				target_user_current_membership,
-				MembershipState::Ban | MembershipState::Leave
-			) {
-				if sender_creator {
-					// sender is a creator
-					true
-				} else if sender_power.filter(|&p| p >= &power_levels.kick).is_none() {
-					// sender lacks kick power level
-					false
-				} else if let Some(sp) = sender_power {
-					if let Some(tp) = target_power {
-						// sender must have more power than target
-						sp > tp
-					} else {
-						// target has default power level
-						true
-					}
-				} else {
-					// sender has default power level
-					false
-				}
-			} else {
-				true
-			};
 			if sender == target_user {
-				// self-leave
-				// let allow = target_user_current_membership == MembershipState::Join
-				// 	|| target_user_current_membership == MembershipState::Invite
-				// 	|| target_user_current_membership == MembershipState::Knock;
+				// If the sender matches state_key, allow if that user's current
+				// membership state is invite, join, or knock.
 				let allow = matches!(
 					target_user_current_membership,
 					MembershipState::Join | MembershipState::Invite | MembershipState::Knock
@@ -1064,48 +1026,53 @@ where
 				trace!(sender=%sender, "allowing leave");
 				allow
 			} else if !sender_is_joined {
+				// If the sender's current membership state is not join, reject.
 				warn!(
 					%sender,
 					?sender_membership_event_id,
 					"sender cannot kick another user as they are not joined to the room",
 				);
 				false
-			} else if !(can_unban && can_kick) {
-				// If the target is banned, only a room creator or someone with ban power
-				// level can unban them
-				warn!(
-					%sender,
-					?target_user_membership_event_id,
-					?power_levels_event_id,
-					"sender lacks the power level required to unban users",
-				);
-				false
-			} else if !can_kick {
-				warn!(
-					%sender,
-					%target_user,
-					?target_user_membership_event_id,
-					?target_user_current_membership,
-					?power_levels_event_id,
-					"sender does not have enough power to kick the target",
-				);
-				false
 			} else {
-				trace!(
-					%sender,
-					%target_user,
-					?target_user_membership_event_id,
-					?target_user_current_membership,
-					sender_pl=?sender_power,
-					target_pl=?target_power,
-					required_pl=?power_levels.kick,
-					"allowing kick/unban",
-				);
-				true
+				// If the target user's current membership state is ban, and the
+				// sender's power level is less than the ban level, reject.
+				// If the sender's power level is greater than or equal to
+				// the kick level, and the target user's power level is less
+				// than the sender's power level, allow.
+				let cannot_unban = target_user_current_membership == MembershipState::Ban
+					&& sender_power < effective_power_levels.ban;
+				let can_kick =
+					sender_power >= effective_power_levels.kick && target_power < sender_power;
+				if cannot_unban {
+					warn!(
+						%sender,
+						?target_user_membership_event_id,
+						?power_levels_event_id,
+						"sender lacks the power level required to unban users",
+					);
+					false
+				} else if can_kick {
+					trace!(%sender, "allowing kick or unban");
+					true
+				} else {
+					warn!(
+						%sender,
+						%target_user,
+						?target_user_membership_event_id,
+						?target_user_current_membership,
+						?power_levels_event_id,
+						sender_pl=?sender_power,
+						target_pl=?target_power,
+						required_pl=?effective_power_levels.kick,
+						"sender does not have enough power to kick the target",
+					);
+					false
+				}
 			}
 		},
 		| MembershipState::Ban =>
 			if !sender_is_joined {
+				// If the sender's current membership state is not join, reject.
 				warn!(
 					%sender,
 					?sender_membership_event_id,
@@ -1113,9 +1080,11 @@ where
 				);
 				false
 			} else {
-				let allow = sender_creator
-					|| (sender_power.filter(|&p| p >= &power_levels.ban).is_some()
-						&& target_power < sender_power);
+				// If the sender's power level is greater than or equal to the
+				// ban level, and the target user's power level is less than
+				// the sender's power level, allow. Otherwise, reject.
+				let allow =
+					sender_power >= effective_power_levels.ban && target_power < sender_power;
 				if !allow {
 					warn!(
 						%sender,
@@ -1127,19 +1096,19 @@ where
 				}
 				allow
 			},
-		| MembershipState::Knock if room_version.allow_knocking => {
-			// 1. If the `join_rule` is anything other than `knock` or `knock_restricted`,
-			//    reject.
+		| MembershipState::Knock if room_version.authorization.knocking => {
+			// 1. If the `join_rule` is anything other than `knock` or
+			//    `knock_restricted`, reject.
 			if !matches!(join_rules, JoinRule::KnockRestricted(_) | JoinRule::Knock) {
 				warn!(
 					"Join rule is not set to knock or knock_restricted, knocking is not allowed"
 				);
 				false
 			} else if matches!(join_rules, JoinRule::KnockRestricted(_))
-				&& !room_version.knock_restricted_join_rule
+				&& !room_version.authorization.knock_restricted_join_rule
 			{
-				// 2. If the `join_rule` is `knock_restricted`, but the room does not support
-				//    `knock_restricted`, reject.
+				// 2. If the `join_rule` is `knock_restricted`, but the room
+				//    does not support `knock_restricted`, reject.
 				warn!(
 					"Join rule is set to knock_restricted but room version does not support \
 					 knock_restricted, knocking is not allowed"
@@ -1157,8 +1126,8 @@ where
 				sender_membership,
 				MembershipState::Ban | MembershipState::Invite | MembershipState::Join
 			) {
-				// 4. If the `sender`'s current membership is not `ban`, `invite`, or `join`,
-				//    allow.
+				// 4. If the `sender`'s current membership is not `ban`,
+				//    `invite`, or `join`, allow.
 				// 5. Otherwise, reject.
 				warn!(
 					?target_user_membership_event_id,
@@ -1191,13 +1160,16 @@ where
 ///
 /// Does the event have the correct userId as its state_key if it's not the ""
 /// state_key.
-fn can_send_event(event: &impl Event, ple: Option<&impl Event>, user_level: Int) -> bool {
-	// TODO(hydra): This function does not care about creators!
+fn can_send_event(
+	event: &impl Event,
+	ple: Option<&impl Event>,
+	user_level: UserPowerLevel,
+) -> bool {
 	let event_type_power_level = get_send_level(event.event_type(), event.state_key(), ple);
 
 	debug!(
 		required_level = i64::from(event_type_power_level),
-		user_level = i64::from(user_level),
+		?user_level,
 		state_key = ?event.state_key(),
 		power_level_event_id = ?ple.map(|e| e.event_id().as_str()),
 		"permissions factors",
@@ -1207,11 +1179,12 @@ fn can_send_event(event: &impl Event, ple: Option<&impl Event>, user_level: Int)
 		return false;
 	}
 
-	if event.state_key().is_some_and(|k| k.starts_with('@'))
-		&& event.state_key() != Some(event.sender().as_str())
+	if event
+		.state_key()
+		.is_some_and(|k| k.starts_with('@') && k != event.sender().as_str())
 	{
 		warn!(
-			%user_level,
+			?user_level,
 			required=%event_type_power_level,
 			state_key=?event.state_key(),
 			sender=%event.sender(),
@@ -1226,10 +1199,10 @@ fn can_send_event(event: &impl Event, ple: Option<&impl Event>, user_level: Int)
 /// Confirm that the event sender has the required power levels.
 #[allow(clippy::cognitive_complexity)]
 fn check_power_levels(
-	room_version: &RoomVersion,
+	room_version: &RoomVersionRules,
 	power_event: &impl Event,
 	previous_power_event: Option<&impl Event>,
-	user_level: Int,
+	user_level: UserPowerLevel,
 	creators: &BTreeSet<OwnedUserId>,
 ) -> Option<bool> {
 	match power_event.state_key() {
@@ -1245,16 +1218,17 @@ fn check_power_levels(
 	}
 
 	// - If any of the keys users_default, events_default, state_default, ban,
-	//   redact, kick, or invite in content are present and not an integer, reject.
-	// - If either of the keys events or notifications in content are present and
-	//   not a dictionary with values that are integers, reject.
-	// - If users key in content is not a dictionary with keys that are valid user
-	//   IDs with values that are integers, reject.
+	//   redact, kick, or invite in content are present and not an integer,
+	//   reject.
+	// - If either of the keys events or notifications in content are present
+	//   and not a dictionary with values that are integers, reject.
+	// - If users key in content is not a dictionary with keys that are valid
+	//   user IDs with values that are integers, reject.
 	let user_content: RoomPowerLevelsEventContent =
 		deserialize_power_levels(power_event.content().get(), room_version)?;
 
-	// Validation of users is done in Ruma, synapse for loops validating user_ids
-	// and integers here
+	// Validation of users is done in Ruma, synapse for loops validating
+	// user_ids and integers here
 	debug!("validation of power event finished");
 
 	#[allow(clippy::manual_let_else)]
@@ -1289,8 +1263,8 @@ fn check_power_levels(
 	let old_state = &current_content;
 	let new_state = &user_content;
 
-	// synapse does not have to split up these checks since we can't combine UserIds
-	// and EventTypes we do 2 loops
+	// synapse does not have to split up these checks since we can't combine
+	// UserIds and EventTypes we do 2 loops
 
 	// UserId loop
 	for user in user_levels_to_check {
@@ -1304,29 +1278,33 @@ fn check_power_levels(
 			continue;
 		}
 
-		// If the current value is equal to the sender's current power level, reject
-		if user != power_event.sender() && old_level == Some(&user_level) {
+		// If the current value is equal to the sender's current power level,
+		// reject
+		if user != power_event.sender()
+			&& old_level.map(|i| UserPowerLevel::Int(*i)) == Some(user_level)
+		{
 			warn!(
 				?old_level,
 				?new_level,
 				?user,
-				%user_level,
+				?user_level,
 				sender=%power_event.sender(),
 				"cannot alter the power level of a user with the same power level as sender's own"
 			);
 			return Some(false); // cannot remove ops level == to own
 		}
 
-		// If the current value is higher than the sender's current power level, reject
-		// If the new value is higher than the sender's current power level, reject
-		let old_level_too_big = old_level > Some(&user_level);
-		let new_level_too_big = new_level > Some(&user_level);
+		// If the current value is higher than the sender's current power level,
+		// reject If the new value is higher than the sender's current power
+		// level, reject
+		let old_level_too_big = old_level.map(|i| UserPowerLevel::Int(*i)) > Some(user_level);
+		let new_level_too_big = new_level.map(|i| UserPowerLevel::Int(*i)) > Some(user_level);
 		if old_level_too_big {
 			warn!(
 				?old_level,
 				?new_level,
 				?user,
-				%user_level,
+				?user_level,
 				sender=%power_event.sender(),
 				"cannot alter the power level of a user with a higher power level than sender's own"
 			);
@@ -1337,7 +1315,7 @@ fn check_power_levels(
 				?old_level,
 				?new_level,
 				?user,
-				%user_level,
+				?user_level,
 				sender=%power_event.sender(),
 				"cannot set the power level of a user to a level higher than sender's own"
 			);
@@ -1353,16 +1331,17 @@ fn check_power_levels(
 			continue;
 		}
 
-		// If the current value is higher than the sender's current power level, reject
-		// If the new value is higher than the sender's current power level, reject
-		let old_level_too_big = old_level > Some(&user_level);
-		let new_level_too_big = new_level > Some(&user_level);
+		// If the current value is higher than the sender's current power level,
+		// reject If the new value is higher than the sender's current power
+		// level, reject
+		let old_level_too_big = old_level.map(|i| UserPowerLevel::Int(*i)) > Some(user_level);
+		let new_level_too_big = new_level.map(|i| UserPowerLevel::Int(*i)) > Some(user_level);
 		if old_level_too_big {
 			warn!(
 				?old_level,
 				?new_level,
 				?ev_type,
-				%user_level,
+				?user_level,
 				sender=%power_event.sender(),
 				"cannot alter the power level of an event with a higher power level than sender's own"
 			);
@@ -1373,7 +1352,7 @@ fn check_power_levels(
 				?old_level,
 				?new_level,
 				?ev_type,
-				%user_level,
+				?user_level,
 				sender=%power_event.sender(),
 				"cannot set the power level of an event to a level higher than sender's own"
 			);
@@ -1382,19 +1361,20 @@ fn check_power_levels(
 	}
 
 	// Notifications, currently there is only @room
-	if room_version.limit_notifications_power_levels {
+	if room_version.authorization.limit_notifications_power_levels {
 		let old_level = old_state.notifications.room;
 		let new_level = new_state.notifications.room;
 		if old_level != new_level {
-			// If the current value is higher than the sender's current power level, reject
-			// If the new value is higher than the sender's current power level, reject
+			// If the current value is higher than the sender's current power
+			// level, reject If the new value is higher than the sender's
+			// current power level, reject
 			let old_level_too_big = old_level > user_level;
 			let new_level_too_big = new_level > user_level;
 			if old_level_too_big || new_level_too_big {
 				warn!(
 					?old_level,
 					?new_level,
-					%user_level,
+					?user_level,
 					sender=%power_event.sender(),
 					"cannot alter the power level of notifications greater than sender's own"
 				);
@@ -1424,7 +1404,7 @@ fn check_power_levels(
 				warn!(
 					?old_lvl,
 					?new_lvl,
-					%user_level,
+					?user_level,
 					sender=%power_event.sender(),
 					action=%lvl_name,
 					"cannot alter the power level of action greater than sender's own",
@@ -1451,9 +1431,9 @@ fn get_deserialize_levels(
 /// Does the event redacting come from a user with enough power to redact the
 /// given event.
 fn check_redaction(
-	_room_version: &RoomVersion,
+	_room_version: &RoomVersionRules,
 	redaction_event: &impl Event,
-	user_level: Int,
+	user_level: UserPowerLevel,
 	redact_level: Int,
 ) -> Result<bool> {
 	if user_level >= redact_level {
@@ -1461,8 +1441,8 @@ fn check_redaction(
 		return Ok(true);
 	}
 
-	// If the domain of the event_id of the event being redacted is the same as the
-	// domain of the event_id of the m.room.redaction, allow
+	// If the domain of the event_id of the event being redacted is the same as
+	// the domain of the event_id of the m.room.redaction, allow
 	if redaction_event.event_id().server_name()
 		== redaction_event
 			.redacts()
@@ -1500,80 +1480,154 @@ fn get_send_level(
 		.unwrap_or_else(|| if state_key.is_some() { int!(50) } else { int!(0) })
 }
 
-fn verify_third_party_invite(
+async fn verify_third_party_invite<F, Fut, E>(
 	target_user: Option<&UserId>,
 	sender: &UserId,
-	tp_id: &ThirdPartyInvite,
-	current_third_party_invite: Option<&impl Event>,
-) -> bool {
-	// 1. Check for user being banned happens before this is called
-	// checking for mxid and token keys is done by ruma when deserializing
-
-	// The state key must match the invitee
-	if target_user != Some(&tp_id.signed.mxid) {
+	tp_id: &MemberThirdPartyInviteSignedContent,
+	fetch_state: F,
+) -> bool
+where
+	F: Fn(&StateEventType, &str) -> Fut + Send,
+	Fut: Future<Output = Option<E>> + Send,
+	E: Event + Send + Sync,
+{
+	// If content.third_party_invite does not have a signed property, reject.
+	// ^ This would be a deserialization error before this function call, which
+	// equates to a rejection
+	let signed = &tp_id.signed;
+	// If signed does not have mxid and token properties, reject.
+	let Some(mxid) = signed.mxid() else {
+		warn!("Invite third party signed content is missing or has invalid `mxid` property");
 		return false;
-	}
-
-	// If there is no m.room.third_party_invite event in the current room state with
-	// state_key matching token, reject
-	#[allow(clippy::manual_let_else)]
-	let current_tpid = match current_third_party_invite {
-		| Some(id) => id,
-		| None => return false,
 	};
-
-	if current_tpid.state_key() != Some(&tp_id.signed.token) {
+	let Some(token) = signed.token() else {
+		warn!("Invite third party signed content is missing or has invalid `token` property");
+		return false;
+	};
+	if let Err(e) = mxid.validate_historical() {
+		warn!(error=?e, ?mxid, "Invite third party signed content has invalid `mxid` property");
 		return false;
 	}
-
-	if sender != current_tpid.sender() {
+	// If mxid does not match state_key, reject.
+	// N.B. target_user is the state_key
+	if target_user.is_none_or(|u| u != mxid) {
+		warn!(?target_user, %mxid, "Invite third party mxid does not match membership state key");
 		return false;
 	}
-
+	// If there is no m.room.third_party_invite event in the current room state
+	// with state_key matching token, reject.
+	let Some(current_third_party_invite) =
+		fetch_state(&StateEventType::RoomThirdPartyInvite, token).await
+	else {
+		warn!("No third party invite associated with the invite's third party invite found");
+		return false;
+	};
+	let Ok(tpi_content) = current_third_party_invite
+		.get_content::<RoomThirdPartyInviteContentFields>()
+		.inspect_err(
+			|e| warn!(error=?e, "Third party invite event content is invalid (cannot deserialize)"),
+		)
+	else {
+		return false;
+	};
+	if current_third_party_invite.state_key() != Some(token) {
+		warn!(
+			state_key=?current_third_party_invite.state_key(),
+			%token,
+			"Third party invite state key mismatch with signed invite token"
+		);
+		return false;
+	}
+	// If sender does not match sender of the m.room.third_party_invite, reject.
+	if sender != current_third_party_invite.sender() {
+		warn!(
+			?sender,
+			third_party_invite_sender=%current_third_party_invite.sender(),
+			"Third party invite sender does not match invite membership sender"
+		);
+		return false;
+	}
 	// If any signature in signed matches any public key in the
-	// m.room.third_party_invite event, allow
-	#[allow(clippy::manual_let_else)]
-	let tpid_ev =
-		match from_json_str::<RoomThirdPartyInviteEventContent>(current_tpid.content().get()) {
-			| Ok(ev) => ev,
-			| Err(_) => return false,
-		};
+	// m.room.third_party_invite event, allow. The public keys are in content of
+	// m.room.third_party_invite as:
+	//
+	//     A single public key in the public_key property.
+	//     A list of public keys in the public_keys property.
 
-	#[allow(clippy::manual_let_else)]
-	let decoded_invite_token = match Base64::parse(&tp_id.signed.token) {
-		| Ok(tok) => tok,
-		// FIXME: Log a warning?
-		| Err(_) => return false,
+	// NOTE: Technically the two below operations shouldn't be fallible at this
+	// point in execution, but if we can't de/serialize them now, we won't be
+	// able to in the future, so rejecting the event is the right way to go.
+	// We log an error though since this is unexpected.
+	let Ok(signed_json) = to_canonical_json_string_for_signing(&signed.0).inspect_err(
+		|e| error!(error=?e, "Canonical signed object cannot be cast to a signing string"),
+	) else {
+		return false;
 	};
+	let signatures = signed
+		.signatures()
+		.unwrap_or_default() // Empty sigs object will never pass so this is fine
+		.values()
+		.filter_map(|signatures| signatures.as_object())
+		.flat_map(|signatures| {
+			signatures.iter().map(|(key, sig)| {
+				let key_id = SigningKeyId::<AnyKeyName>::parse(key).ok()?;
+				base64::Base64::<Standard>::parse(sig.as_str()?)
+					.map(|parsed| (key_id.algorithm(), parsed))
+					.ok()
+			})
+		})
+		.flatten()
+		.collect::<Vec<_>>();
 
-	// A list of public keys in the public_keys field
-	for key in tpid_ev.public_keys.unwrap_or_default() {
-		if key.public_key == decoded_invite_token {
-			return true;
+	for public_key_bytes in tpi_content
+		.public_key
+		.into_iter()
+		.chain(
+			tpi_content
+				.public_keys
+				.unwrap_or_default()
+				.iter()
+				.map(|pk| pk.public_key.clone()),
+		)
+		.filter_map(|pk| pk.decode().ok())
+	{
+		for (algorithm, signature) in &signatures {
+			if signatures::verify_canonical_json_bytes(
+				algorithm,
+				&public_key_bytes,
+				signature.as_bytes(),
+				signed_json.as_bytes(),
+			)
+			.is_ok()
+			{
+				return true;
+			}
 		}
 	}
 
-	// A single public key in the public_key field
-	tpid_ev.public_key == decoded_invite_token
+	warn!("Invite via third party was not signed by any associated public keys");
+	false
 }
 
 #[cfg(test)]
 mod tests {
-	use ruma::events::{
-		StateEventType, TimelineEventType,
-		room::{
-			join_rules::{
-				AllowRule, JoinRule, Restricted, RoomJoinRulesEventContent, RoomMembership,
+	use ruma::{
+		events::{
+			StateEventType, TimelineEventType,
+			room::{
+				join_rules::{AllowRule, JoinRule, Restricted, RoomJoinRulesEventContent},
+				member::{MembershipState, RoomMemberEventContent},
 			},
-			member::{MembershipState, RoomMemberEventContent},
 		},
+		room::RoomMembership,
+		room_version_rules::RoomVersionRules,
 	};
 	use serde_json::value::to_raw_value as to_raw_json_value;
 
 	use crate::{
-		matrix::{Event, EventTypeExt, Pdu as PduEvent},
+		matrix::{Event, EventTypeExt},
 		state_res::{
-			RoomVersion, StateMap,
+			StateMap,
 			event_auth::valid_membership_change,
 			test_utils::{
 				INITIAL_EVENTS, INITIAL_EVENTS_CREATE_ROOM, alice, charlie, ella, event_id,
@@ -1582,8 +1636,8 @@ mod tests {
 		},
 	};
 
-	#[test]
-	fn test_ban_pass() {
+	#[tokio::test]
+	async fn test_ban_pass() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1605,30 +1659,33 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = charlie();
 		let sender = alice();
 
 		assert!(
 			valid_membership_change(
-				&RoomVersion::V6,
+				&RoomVersionRules::V6,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				None,
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}
 
-	#[test]
-	fn test_join_non_creator() {
+	#[tokio::test]
+	async fn test_join_non_creator() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1650,30 +1707,33 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = charlie();
 		let sender = charlie();
 
 		assert!(
 			!valid_membership_change(
-				&RoomVersion::V6,
+				&RoomVersionRules::V6,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				None,
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}
 
-	#[test]
-	fn test_join_creator() {
+	#[tokio::test]
+	async fn test_join_creator() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1695,30 +1755,33 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = alice();
 		let sender = alice();
 
 		assert!(
 			valid_membership_change(
-				&RoomVersion::V6,
+				&RoomVersionRules::V6,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				None,
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}
 
-	#[test]
-	fn test_ban_fail() {
+	#[tokio::test]
+	async fn test_ban_fail() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1740,30 +1803,33 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = alice();
 		let sender = charlie();
 
 		assert!(
 			!valid_membership_change(
-				&RoomVersion::V6,
+				&RoomVersionRules::V6,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				None,
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}
 
-	#[test]
-	fn test_restricted_join_rule() {
+	#[tokio::test]
+	async fn test_restricted_join_rule() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1802,48 +1868,52 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = ella();
 		let sender = ella();
 
 		assert!(
 			valid_membership_change(
-				&RoomVersion::V9,
+				&RoomVersionRules::V9,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				Some(alice()),
 				&MembershipState::Join,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 
 		assert!(
 			!valid_membership_change(
-				&RoomVersion::V9,
+				&RoomVersionRules::V9,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				Some(ella()),
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}
 
-	#[test]
-	fn test_knock() {
+	#[tokio::test]
+	async fn test_knock() {
 		let _ = tracing::subscriber::set_default(
 			tracing_subscriber::fmt().with_test_writer().finish(),
 		);
@@ -1874,24 +1944,27 @@ mod tests {
 		);
 
 		let fetch_state = |ty, key| auth_events.get(&(ty, key)).cloned();
+		let async_fetch_state =
+			|t: &StateEventType, k: &str| std::future::ready(fetch_state(t.to_owned(), k.into()));
 		let target_user = ella();
 		let sender = ella();
 
 		assert!(
 			valid_membership_change(
-				&RoomVersion::V7,
+				&RoomVersionRules::V7,
 				target_user,
 				fetch_state(StateEventType::RoomMember, target_user.as_str().into()).as_ref(),
 				sender,
 				fetch_state(StateEventType::RoomMember, sender.as_str().into()).as_ref(),
 				&requester,
-				None::<&PduEvent>,
+				&async_fetch_state,
 				fetch_state(StateEventType::RoomPowerLevels, "".into()).as_ref(),
 				fetch_state(StateEventType::RoomJoinRules, "".into()).as_ref(),
 				None,
 				&MembershipState::Leave,
 				&fetch_state(StateEventType::RoomCreate, "".into()).unwrap(),
 			)
+			.await
 			.unwrap()
 		);
 	}

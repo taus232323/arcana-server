@@ -9,14 +9,14 @@
     <meta name="robots" content="noindex" />
     {%- endif %}
 
-    <link rel="icon" href="/_continuwuity/resources/favicon.ico" sizes="any">
-    <link rel="icon" href="/_continuwuity/resources/logo.svg" type="image/svg+xml">
-    <link rel="apple-touch-icon" href="/_continuwuity/resources/apple-touch-icon.png">
+    <link rel="icon" href="{{ crate::ROUTE_PREFIX }}/resources/favicon.ico" sizes="any">
+    <link rel="icon" href="{{ crate::ROUTE_PREFIX }}/resources/logo.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="{{ crate::ROUTE_PREFIX }}/resources/apple-touch-icon.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Unbounded:wght@600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/_continuwuity/resources/common.css">
-    <link rel="stylesheet" href="/_continuwuity/resources/components.css">
+    <link rel="stylesheet" href="{{ crate::ROUTE_PREFIX }}/resources/common.css">
+    <link rel="stylesheet" href="{{ crate::ROUTE_PREFIX }}/resources/components.css">
     {% block head %}{% endblock %}
 </head>
 
@@ -24,7 +24,7 @@
     <main>{%~ block content %}{% endblock ~%}</main>
     {%~ block footer ~%}
         <footer>
-            <img class="logo" src="/_continuwuity/resources/logo.svg" alt="Arcana">
+            <img class="logo" src="{{ crate::ROUTE_PREFIX }}/resources/logo.svg" alt="Arcana">
             <p>Arcana {{ env!("CARGO_PKG_VERSION") }}
                 {%~ if let Some(version_info) = conduwuit_build_metadata::version_tag() ~%}
                     {%~ if let Some(url) = conduwuit_build_metadata::GIT_REMOTE_COMMIT_URL.or(conduwuit_build_metadata::GIT_REMOTE_WEB_URL) ~%}

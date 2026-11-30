@@ -9,50 +9,52 @@ repository.workspace = true
 version.workspace = true
 
 [lib]
+doctest = false
 path = "mod.rs"
 crate-type = [
-	"rlib",
-#	"dylib",
+    "rlib",
+    #	"dylib",
 ]
 
 [features]
 brotli_compression = [
-	"reqwest/brotli",
-]
-conduwuit_mods = [
-    "dep:libloading"
+    "reqwest/brotli",
 ]
 gzip_compression = [
-	"reqwest/gzip",
-]
-hardened_malloc = [
-	"dep:hardened_malloc-rs"
+    "reqwest/gzip",
 ]
 jemalloc = [
-	"dep:tikv-jemalloc-sys",
-	"dep:tikv-jemalloc-ctl",
-	"dep:tikv-jemallocator",
+    "dep:tikv-jemalloc-sys",
+    "dep:tikv-jemalloc-ctl",
+    "dep:tikv-jemallocator",
+]
+# Uses mimalloc for Rust allocations and, via `override`, exports
+# malloc/free/etc. so C/C++ dependencies (RocksDB, zstd, lz4, ...) use it too.
+# Mutually exclusive with `jemalloc` on non-MSVC targets.
+mimalloc = [
+    "dep:libmimalloc-sys",
+    "dep:mimalloc",
+    "libmimalloc-sys/override",
 ]
 jemalloc_conf = []
 jemalloc_prof = [
-	"tikv-jemalloc-sys/profiling",
+    "tikv-jemalloc-sys?/profiling",
 ]
 jemalloc_stats = [
-    "tikv-jemalloc-sys/stats",
-    "tikv-jemalloc-ctl/stats",
-    "tikv-jemallocator/stats",
+    "tikv-jemalloc-sys?/stats",
+    "tikv-jemalloc-ctl?/stats",
+    "tikv-jemallocator?/stats",
 ]
 perf_measurements = []
 release_max_log_level = [
-	"tracing/max_level_trace",
-	"tracing/release_max_level_info",
-	"log/max_level_trace",
-	"log/release_max_level_info",
+    "tracing/max_level_trace",
+    "tracing/release_max_level_info",
 ]
 sentry_telemetry = []
 zstd_compression = [
     "reqwest/zstd",
 ]
+openreg = []
 
 [dependencies]
 argon2.workspace = true
@@ -70,23 +72,19 @@ conduwuit-build-metadata.workspace = true
 const-str.workspace = true
 core_affinity.workspace = true
 ctor.workspace = true
+dtor.workspace = true
 cyborgtime.workspace = true
 either.workspace = true
 figment.workspace = true
 futures.workspace = true
+governor.workspace = true
 http-body-util.workspace = true
 http.workspace = true
 ipaddress.workspace = true
-itertools.workspace = true
 libc.workspace = true
-libloading.workspace = true
-libloading.optional = true
-log.workspace = true
 lettre.workspace = true
 num-traits.workspace = true
 rand.workspace = true
-# tied to passwordhash 0.5.0
-rand_core = { version = "0.6.4", features = ["getrandom"] }
 regex.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
@@ -113,18 +111,25 @@ tracing-subscriber.workspace = true
 tracing.workspace = true
 url.workspace = true
 parking_lot.workspace = true
+opentelemetry.workspace = true
+opentelemetry-semantic-conventions.workspace = true
+prometheus.workspace = true
 lock_api.workspace = true
 hyper-util.workspace = true
+resolvematrix.workspace = true
+openidconnect.workspace = true
+libmimalloc-sys.optional = true
+libmimalloc-sys.workspace = true
+mimalloc.optional = true
+mimalloc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
-[target.'cfg(all(not(target_env = "msvc"), target_os = "linux"))'.dependencies]
-hardened_malloc-rs.workspace = true
-hardened_malloc-rs.optional = true
-
 [dev-dependencies]
 maplit.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-prometheus.workspace = true
 
 [lints]
 workspace = true

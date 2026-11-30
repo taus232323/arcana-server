@@ -1,398 +1,468 @@
-use axum::RequestPartsExt;
-use axum_extra::{
-	TypedHeader,
-	headers::{Authorization, authorization::Bearer},
-	typed_header::TypedHeaderRejectionReason,
+use std::{
+	any::{Any, TypeId},
+	collections::BTreeSet,
+	net::IpAddr,
 };
-use conduwuit::{Err, Error, Result, debug_error, err, warn};
-use futures::{
-	TryFutureExt,
-	future::{
-		Either::{Left, Right},
-		select_ok,
-	},
-	pin_mut,
+
+use conduwuit::{
+	Err, Error, Result,
+	config::experiments::ToggledExperiment,
+	err,
+	utils::{IterStream, millis_since_unix_epoch},
 };
+use http::StatusCode;
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName,
-	OwnedUserId, UserId,
+	DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedServerName, OwnedUserId, UInt,
+	UserId,
 	api::{
-		AuthScheme, IncomingRequest, Metadata,
-		client::{
-			directory::get_public_rooms,
-			error::ErrorKind,
-			profile::{get_avatar_url, get_display_name, get_profile, get_profile_key},
-			voip::get_turn_server_info,
+		IncomingRequest, OAuthClientScope,
+		auth_scheme::{
+			AccessToken, AccessTokenOptional, AppserviceToken, AppserviceTokenOptional,
+			AuthScheme, NoAccessToken, NoAuthentication,
 		},
-		federation::{authentication::XMatrix, openid::get_openid_userinfo},
+		client,
+		error::{
+			ErrorKind, InsufficientUserAuthenticationErrorData, LimitExceededErrorData,
+			UnknownTokenErrorData,
+		},
+		federation::authentication::ServerSignatures,
 	},
+	assign,
 };
 use service::{
 	Services,
 	server_keys::{PubKeyMap, PubKeys},
+	users::AccessTokenStatus,
 };
 
-use super::request::Request;
-use crate::service::appservice::RegistrationInfo;
+use crate::{router::args::AuthQueryParams, service::appservice::RegistrationInfo};
 
-enum Token {
-	Appservice(Box<RegistrationInfo>),
-	User((OwnedUserId, OwnedDeviceId)),
-	Invalid,
-	None,
+pub(crate) enum ClientIdentity {
+	User {
+		sender_user: OwnedUserId,
+		sender_device: OwnedDeviceId,
+	},
+	Appservice {
+		sender_user: OwnedUserId,
+		sender_device: Option<OwnedDeviceId>,
+		appservice_info: Box<RegistrationInfo>,
+	},
 }
 
-pub(super) struct Auth {
-	pub(super) origin: Option<OwnedServerName>,
-	pub(super) sender_user: Option<OwnedUserId>,
-	pub(super) sender_device: Option<OwnedDeviceId>,
-	pub(super) appservice_info: Option<RegistrationInfo>,
-}
-
-pub(super) async fn auth(
-	services: &Services,
-	request: &mut Request,
-	json_body: Option<&CanonicalJsonValue>,
-	metadata: &Metadata,
-) -> Result<Auth> {
-	let bearer: Option<TypedHeader<Authorization<Bearer>>> =
-		request.parts.extract().await.unwrap_or(None);
-	let token = match &bearer {
-		| Some(TypedHeader(Authorization(bearer))) => Some(bearer.token()),
-		| None => request.query.access_token.as_deref(),
-	};
-
-	let token = find_token(services, token).await?;
-
-	if metadata.authentication == AuthScheme::None {
-		match metadata {
-			| &get_public_rooms::v3::Request::METADATA => {
-				match token {
-					| Token::Appservice(_) | Token::User(_) => {
-						// we should have validated the token above
-						// already
-					},
-					| Token::None | Token::Invalid => {
-						return Err(Error::BadRequest(
-							ErrorKind::MissingToken,
-							"Missing or invalid access token.",
-						));
-					},
-				}
-			},
-			| &get_profile::v3::Request::METADATA
-			| &get_profile_key::unstable::Request::METADATA
-			| &get_display_name::v3::Request::METADATA
-			| &get_avatar_url::v3::Request::METADATA => {
-				if services.server.config.require_auth_for_profile_requests {
-					match token {
-						| Token::Appservice(_) | Token::User(_) => {
-							// we should have validated the token above
-							// already
-						},
-						| Token::None | Token::Invalid => {
-							return Err(Error::BadRequest(
-								ErrorKind::MissingToken,
-								"Missing or invalid access token.",
-							));
-						},
-					}
-				}
-			},
-			| _ => {},
+impl ClientIdentity {
+	pub(crate) fn sender_user(&self) -> Option<&UserId> {
+		match self {
+			| Self::User { sender_user, .. } | Self::Appservice { sender_user, .. } =>
+				Some(sender_user),
 		}
 	}
 
-	match (metadata.authentication, token) {
-		| (AuthScheme::AccessToken, Token::Appservice(info)) =>
-			Ok(auth_appservice(services, request, info).await?),
-		| (
-			AuthScheme::None | AuthScheme::AccessTokenOptional | AuthScheme::AppserviceToken,
-			Token::Appservice(info),
-		) => Ok(Auth {
-			origin: None,
-			sender_user: None,
-			sender_device: None,
-			appservice_info: Some(*info),
-		}),
-		| (AuthScheme::AccessToken, Token::None) => match metadata {
-			| &get_turn_server_info::v3::Request::METADATA => {
-				if services.server.config.turn_allow_guests {
-					Ok(Auth {
-						origin: None,
-						sender_user: None,
-						sender_device: None,
-						appservice_info: None,
-					})
-				} else {
-					Err(Error::BadRequest(ErrorKind::MissingToken, "Missing access token."))
-				}
-			},
-			| _ => Err(Error::BadRequest(ErrorKind::MissingToken, "Missing access token.")),
-		},
-		| (
-			AuthScheme::AccessToken | AuthScheme::AccessTokenOptional | AuthScheme::None,
-			Token::User((user_id, device_id)),
-		) => {
-			let is_locked = services.users.is_locked(&user_id).await.map_err(|e| {
-				err!(Request(Forbidden(warn!("Failed to check user lock status: {e}"))))
+	pub(crate) fn expect_sender_user(&self) -> Result<&UserId> {
+		match self {
+			| Self::User { sender_user, .. } | Self::Appservice { sender_user, .. } =>
+				Ok(sender_user),
+		}
+	}
+
+	pub(crate) fn sender_device(&self) -> Option<&DeviceId> {
+		match self {
+			| Self::User { sender_device, .. } => Some(sender_device),
+			| Self::Appservice { sender_device, .. } => sender_device.as_deref(),
+		}
+	}
+
+	pub(crate) fn expect_sender_device(&self) -> Result<&DeviceId> {
+		match self {
+			| Self::User { sender_device, .. }
+			| Self::Appservice { sender_device: Some(sender_device), .. } => Ok(sender_device),
+			| Self::Appservice { sender_device: None, .. } =>
+				Err!(Request(Forbidden("Appservices must masquerade to use this endpoint."))),
+		}
+	}
+
+	pub(crate) fn appservice_info(&self) -> Option<&RegistrationInfo> {
+		match self {
+			| Self::User { .. } => None,
+			| Self::Appservice { appservice_info, .. } => Some(appservice_info),
+		}
+	}
+
+	pub(crate) fn is_appservice(&self) -> bool { matches!(self, Self::Appservice { .. }) }
+}
+
+pub(crate) trait CheckAuth: AuthScheme {
+	type Identity: Send;
+
+	fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		incoming_request: &hyper::Request<&[u8]>,
+		request_ip: IpAddr,
+		authentication: Self::Output,
+		query: AuthQueryParams,
+	) -> impl Future<Output = Result<Self::Identity>> + Send;
+}
+
+impl CheckAuth for ServerSignatures {
+	type Identity = OwnedServerName;
+
+	async fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		incoming_request: &hyper::Request<&[u8]>,
+		_request_ip: IpAddr,
+		authentication: Self::Output,
+		_query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		let min_valid_ts =
+			MilliSecondsSinceUnixEpoch(UInt::new_saturating(millis_since_unix_epoch()));
+
+		let key = services
+			.server_keys
+			.get_single_verify_key(&authentication.origin, &authentication.key, min_valid_ts)
+			.await
+			.ok_or_else(|| {
+				err!(Request(Unauthorized(debug_warn!(
+					origin=%authentication.origin,
+					"Unable to acquire your signing key (ID: {})",
+					authentication.key
+				))))
 			})?;
-			if is_locked {
-				// Only /logout and /logout/all are allowed for locked users
-				if !matches!(
-					metadata,
-					&ruma::api::client::session::logout::v3::Request::METADATA
-						| &ruma::api::client::session::logout_all::v3::Request::METADATA
-				) {
-					return Err(Error::BadRequest(
-						ErrorKind::UserLocked,
-						"This account has been locked.",
-					));
+
+		let keys: PubKeys = [(authentication.key.to_string(), key.key)].into();
+		let keys: PubKeyMap = [(authentication.origin.as_str().into(), keys)].into();
+
+		match authentication.verify_http_request(
+			incoming_request,
+			services.globals.server_name(),
+			&keys,
+		) {
+			| Ok(()) => {
+				if services
+					.moderation
+					.is_remote_server_forbidden(&authentication.origin)
+				{
+					return Err!(Request(Forbidden(
+						"You are blocked from federating with this server."
+					)));
 				}
-			}
-			Ok(Auth {
-				origin: None,
-				sender_user: Some(user_id),
-				sender_device: Some(device_id),
-				appservice_info: None,
-			})
-		},
-		| (AuthScheme::ServerSignatures, Token::None) =>
-			Ok(auth_server(services, request, json_body).await?),
-		| (
-			AuthScheme::None | AuthScheme::AppserviceToken | AuthScheme::AccessTokenOptional,
-			Token::None,
-		) => Ok(Auth {
-			sender_user: None,
-			sender_device: None,
-			origin: None,
-			appservice_info: None,
-		}),
-		| (AuthScheme::ServerSignatures, Token::Appservice(_) | Token::User(_)) =>
-			Err(Error::BadRequest(
-				ErrorKind::Unauthorized,
-				"Only server signatures should be used on this endpoint.",
-			)),
-		| (AuthScheme::AppserviceToken, Token::User(_)) => Err(Error::BadRequest(
-			ErrorKind::Unauthorized,
-			"Only appservice access tokens should be used on this endpoint.",
-		)),
-		| (AuthScheme::None, Token::Invalid) => {
-			// OpenID federation endpoint uses a query param with the same name, drop this
-			// once query params for user auth are removed from the spec. This is
-			// required to make integration manager work.
-			if request.query.access_token.is_some()
-				&& metadata == &get_openid_userinfo::v1::Request::METADATA
-			{
-				Ok(Auth {
-					origin: None,
-					sender_user: None,
-					sender_device: None,
-					appservice_info: None,
-				})
-			} else {
-				Err(Error::BadRequest(
-					ErrorKind::UnknownToken { soft_logout: false },
-					"Unknown access token.",
-				))
-			}
-		},
-		| (_, Token::Invalid) => Err(Error::BadRequest(
-			ErrorKind::UnknownToken { soft_logout: false },
-			"Unknown access token.",
-		)),
+
+				// Ping the server as healthy
+				if services.federation.mark_healthy(&authentication.origin) {
+					services
+						.sending
+						.flush_servers([authentication.origin.clone()].stream())
+						.await
+						.ok();
+				}
+
+				Ok(authentication.origin)
+			},
+			| Err(err) => Err!(Request(Unauthorized(debug_warn!(
+				"Failed to verify X-Matrix header: {err}"
+			)))),
+		}
 	}
 }
 
-async fn auth_appservice(
-	services: &Services,
-	request: &Request,
-	info: Box<RegistrationInfo>,
-) -> Result<Auth> {
-	let user_id_default = || {
-		UserId::parse_with_server_name(
-			info.registration.sender_localpart.as_str(),
-			services.globals.server_name(),
+impl CheckAuth for AccessToken {
+	type Identity = ClientIdentity;
+
+	async fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		_incoming_request: &hyper::Request<&[u8]>,
+		_request_ip: IpAddr,
+		authentication: Self::Output,
+		query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		check_access_token(
+			services,
+			&authentication,
+			query,
+			TypeId::of::<R>(),
+			R::required_client_scopes(),
 		)
-	};
+		.await
+	}
+}
 
-	let Ok(user_id) = request
-		.query
-		.user_id
-		.clone()
-		.map_or_else(user_id_default, OwnedUserId::parse)
-	else {
-		return Err!(Request(InvalidUsername("Username is invalid.")));
-	};
+impl CheckAuth for AccessTokenOptional {
+	type Identity = Option<ClientIdentity>;
 
-	if !info.is_user_match(&user_id) {
-		return Err!(Request(Exclusive("User is not in namespace.")));
+	async fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		_incoming_request: &hyper::Request<&[u8]>,
+		request_ip: IpAddr,
+		authentication: Self::Output,
+		query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		if let Some(authentication) = authentication {
+			check_access_token(
+				services,
+				&authentication,
+				query,
+				TypeId::of::<R>(),
+				R::required_client_scopes(),
+			)
+			.await
+			.map(Some)
+		} else {
+			if R::RATE_LIMITED {
+				check_unauthenticated_request_ratelimiting(services, request_ip)?;
+			}
+
+			Ok(None)
+		}
+	}
+}
+
+impl CheckAuth for AppserviceToken {
+	type Identity = RegistrationInfo;
+
+	async fn check<R: IncomingRequest + Any>(
+		services: &Services,
+		_incoming_request: &hyper::Request<&[u8]>,
+		_request_ip: IpAddr,
+		authentication: Self::Output,
+		_query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		check_appservice_token(services, &authentication).await
+	}
+}
+
+impl CheckAuth for AppserviceTokenOptional {
+	type Identity = Option<RegistrationInfo>;
+
+	async fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		_incoming_request: &hyper::Request<&[u8]>,
+		_request_ip: IpAddr,
+		authentication: Self::Output,
+		_query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		if let Some(authentication) = authentication {
+			check_appservice_token(services, &authentication)
+				.await
+				.map(Some)
+		} else {
+			Ok(None)
+		}
+	}
+}
+
+impl CheckAuth for NoAuthentication {
+	type Identity = ();
+
+	fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		_services: &Services,
+		_incoming_request: &hyper::Request<&[u8]>,
+		_request_ip: IpAddr,
+		_authentication: Self::Output,
+		_query: AuthQueryParams,
+	) -> impl Future<Output = Result<Self::Identity>> + Send {
+		std::future::ready(Ok(()))
+	}
+}
+
+impl CheckAuth for NoAccessToken {
+	type Identity = Option<ClientIdentity>;
+
+	async fn check<R: IncomingRequest<Authentication = Self> + Any>(
+		services: &Services,
+		incoming_request: &hyper::Request<&[u8]>,
+		request_ip: IpAddr,
+		_authentication: Self::Output,
+		query: AuthQueryParams,
+	) -> Result<Self::Identity> {
+		// We handle these the same as AccessTokenOptional
+		let authentication = AccessTokenOptional::extract_authentication(incoming_request)
+			.map_err(|err| {
+				err!(Request(Unauthorized(warn!("Failed to extract authorization: {}", err))))
+			})?;
+
+		if let Some(authentication) = authentication {
+			check_access_token(services, &authentication, query, TypeId::of::<R>(), &[
+				OAuthClientScope::ApiFullAccess,
+			])
+			.await
+			.map(Some)
+		} else {
+			if R::RATE_LIMITED {
+				check_unauthenticated_request_ratelimiting(services, request_ip)?;
+			}
+
+			Ok(None)
+		}
+	}
+}
+
+async fn check_access_token(
+	services: &Services,
+	token: &str,
+	query: AuthQueryParams,
+	route: TypeId,
+	required_scopes: &[OAuthClientScope],
+) -> Result<ClientIdentity> {
+	if token.is_empty() {
+		return Err!(Request(Unauthorized("Empty access token.")));
 	}
 
-	// MSC3202/MSC4190: Handle device_id masquerading for appservices.
-	// The device_id can be provided via `device_id` or
-	// `org.matrix.msc3202.device_id` query parameter.
-	let sender_device = if let Some(ref device_id_str) = request.query.device_id {
-		let device_id: &DeviceId = device_id_str.as_str().into();
+	if let Some((sender_user, sender_device, status)) =
+		services.users.find_from_token(token).await
+	{
+		// If the token is expired we return a soft logout
+		if matches!(status, AccessTokenStatus::Expired) {
+			return Err(Error::Request(
+				ErrorKind::UnknownToken(
+					assign!(UnknownTokenErrorData::new(), { soft_logout: true }),
+				),
+				"This token has expired".into(),
+				StatusCode::UNAUTHORIZED,
+			));
+		}
 
-		// Verify the device exists for this user
+		let session_info = services
+			.oauth
+			.get_session_info_for_device(&sender_user, &sender_device)
+			.await;
+
+		if session_info
+			.as_ref()
+			.is_some_and(service::oauth::SessionInfo::has_previous_refresh_token)
+		{
+			services
+				.oauth
+				.clear_previous_refresh_token(&sender_user, &sender_device)
+				.await;
+		}
+
+		// Locked users can only use /logout and /logout/all
 		if services
 			.users
-			.get_device_metadata(&user_id, device_id)
+			.is_locked(&sender_user)
 			.await
-			.is_err()
+			.is_ok_and(std::convert::identity)
 		{
-			return Err!(Request(Forbidden(
-				"Device does not exist for user or appservice cannot masquerade as this device."
-			)));
+			if !(route == TypeId::of::<client::session::logout::v3::Request>()
+				|| route == TypeId::of::<client::session::logout_all::v3::Request>())
+			{
+				return Err!(Request(UserLocked("Your account is locked.")));
+			}
 		}
 
-		Some(device_id.to_owned())
-	} else {
-		None
-	};
-
-	Ok(Auth {
-		origin: None,
-		sender_user: Some(user_id),
-		sender_device,
-		appservice_info: Some(*info),
-	})
-}
-
-async fn auth_server(
-	services: &Services,
-	request: &mut Request,
-	body: Option<&CanonicalJsonValue>,
-) -> Result<Auth> {
-	type Member = (String, CanonicalJsonValue);
-	type Object = CanonicalJsonObject;
-	type Value = CanonicalJsonValue;
-
-	let x_matrix = parse_x_matrix(request).await?;
-	auth_server_checks(services, &x_matrix)?;
-
-	let destination = services.globals.server_name();
-	let origin = &x_matrix.origin;
-	let signature_uri = request
-		.parts
-		.uri
-		.path_and_query()
-		.expect("all requests have a path")
-		.to_string();
-
-	let signature: [Member; 1] =
-		[(x_matrix.key.as_str().into(), Value::String(x_matrix.sig.to_string()))];
-
-	let signatures: [Member; 1] = [(origin.as_str().into(), Value::Object(signature.into()))];
-
-	let authorization: Object = if let Some(body) = body.cloned() {
-		let authorization: [Member; 6] = [
-			("content".into(), body),
-			("destination".into(), Value::String(destination.into())),
-			("method".into(), Value::String(request.parts.method.as_str().into())),
-			("origin".into(), Value::String(origin.as_str().into())),
-			("signatures".into(), Value::Object(signatures.into())),
-			("uri".into(), Value::String(signature_uri)),
-		];
-
-		authorization.into()
-	} else {
-		let authorization: [Member; 5] = [
-			("destination".into(), Value::String(destination.into())),
-			("method".into(), Value::String(request.parts.method.as_str().into())),
-			("origin".into(), Value::String(origin.as_str().into())),
-			("signatures".into(), Value::Object(signatures.into())),
-			("uri".into(), Value::String(signature_uri)),
-		];
-
-		authorization.into()
-	};
-
-	let key = services
-		.server_keys
-		.get_verify_key(origin, &x_matrix.key)
-		.await
-		.map_err(|e| err!(Request(Forbidden(warn!("Failed to fetch signing keys: {e}")))))?;
-
-	let keys: PubKeys = [(x_matrix.key.to_string(), key.key)].into();
-	let keys: PubKeyMap = [(origin.as_str().into(), keys)].into();
-	if let Err(e) = ruma::signatures::verify_json(&keys, authorization) {
-		debug_error!("Failed to verify federation request from {origin}: {e}");
-		if request.parts.uri.to_string().contains('@') {
-			warn!(
-				"Request uri contained '@' character. Make sure your reverse proxy gives \
-				 conduwuit the raw uri (apache: use nocanon)"
-			);
+		// Make sure the user has the right scopes to use the route
+		let mut user_scopes = if let Some(session_info) = &session_info {
+			session_info.scopes()
+		} else {
+			BTreeSet::from_iter([OAuthClientScope::ApiFullAccess])
+		};
+		if (!services.config.experiments.msc4484.is_enabled() || session_info.is_none())
+			&& services.admin.user_is_admin(&sender_user).await
+		{
+			// This is required to make sure admin APIs still work when msc4484
+			// is disabled.
+			// https://forgejo.ellis.link/continuwuation/continuwuity/pulls/2533#issuecomment-40042
+			user_scopes.insert(OAuthClientScope::ServerAdministration);
 		}
 
-		return Err!(Request(Forbidden("Failed to verify X-Matrix signatures.")));
-	}
+		if !required_scopes
+			.iter()
+			.any(|scope| user_scopes.contains(scope))
+		{
+			return Err(Error::Request(
+				ErrorKind::InsufficientUserAuthentication(Box::new(
+					assign!(InsufficientUserAuthenticationErrorData::new(), {
+						scope: required_scopes.iter().cloned().collect()
+					}),
+				)),
+				"You do not have permission to access this endpoint.".into(),
+				StatusCode::UNAUTHORIZED,
+			));
+		}
 
-	Ok(Auth {
-		origin: origin.to_owned().into(),
-		sender_user: None,
-		sender_device: None,
-		appservice_info: None,
-	})
+		Ok(ClientIdentity::User { sender_user, sender_device })
+	} else if let Ok(appservice_info) = services.appservice.find_from_token(token) {
+		let Ok(sender_user) = query.user_id.clone().map_or_else(
+			|| {
+				UserId::parse_with_server_name(
+					appservice_info.registration.sender_localpart.as_str(),
+					services.globals.server_name(),
+				)
+			},
+			UserId::parse,
+		) else {
+			return Err!(Request(InvalidUsername("Username is invalid.")));
+		};
+
+		if !appservice_info.is_user_match(&sender_user) {
+			return Err!(Request(Exclusive("User is not in namespace.")));
+		}
+
+		// MSC3202/MSC4190: Handle device_id masquerading for appservices.
+		// The device_id can be provided via `device_id` or
+		// `org.matrix.msc3202.device_id` query parameter.
+		let sender_device = if let Some(device_id) = query
+			.device_id
+			.or(query.legacy_device_id)
+			.as_deref()
+			.map(Into::into)
+		{
+			// Verify the device exists for this user
+			if services
+				.users
+				.get_device_metadata(&sender_user, device_id)
+				.await
+				.is_err()
+			{
+				return Err!(Request(UnknownDevice("Device does not exist for this user.")));
+			}
+
+			Some(device_id.to_owned())
+		} else {
+			None
+		};
+
+		Ok(ClientIdentity::Appservice {
+			sender_user,
+			sender_device,
+			appservice_info: Box::new(appservice_info),
+		})
+	} else if services.users.is_previous_token(token).await {
+		// Return a soft-logout for previous tokens. This is necessary
+		// to make token refreshing idempotent.
+
+		Err(Error::Request(
+			ErrorKind::UnknownToken(assign!(UnknownTokenErrorData::new(), { soft_logout: true })),
+			"This token has expired".into(),
+			StatusCode::UNAUTHORIZED,
+		))
+	} else {
+		Err(Error::Request(
+			ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+			"Invalid token".into(),
+			StatusCode::UNAUTHORIZED,
+		))
+	}
 }
 
-fn auth_server_checks(services: &Services, x_matrix: &XMatrix) -> Result<()> {
-	if !services.config.allow_federation {
-		return Err!(Config("allow_federation", "Federation is disabled."));
-	}
+async fn check_appservice_token(services: &Services, token: &str) -> Result<RegistrationInfo> {
+	let Ok(appservice_info) = services.appservice.find_from_token(token) else {
+		return Err!(Request(Unauthorized("Invalid appservice token.")));
+	};
 
-	let destination = services.globals.server_name();
-	if x_matrix.destination.as_deref() != Some(destination) {
-		return Err!(Request(Forbidden("Invalid destination.")));
-	}
+	Ok(appservice_info)
+}
 
-	let origin = &x_matrix.origin;
-	if services.moderation.is_remote_server_forbidden(origin) {
-		return Err!(Request(Forbidden(debug_warn!(
-			"Federation requests from {origin} denied."
-		))));
+fn check_unauthenticated_request_ratelimiting(services: &Services, ip: IpAddr) -> Result<()> {
+	if services
+		.config
+		.unauthenticated_request_ratelimit
+		.check_key(&ip)
+		.is_err()
+	{
+		return Err(Error::BadRequest(
+			ErrorKind::LimitExceeded(LimitExceededErrorData::new()),
+			"Rate limit exceeded.",
+		));
 	}
 
 	Ok(())
-}
-
-async fn parse_x_matrix(request: &mut Request) -> Result<XMatrix> {
-	let TypedHeader(Authorization(x_matrix)) = request
-		.parts
-		.extract::<TypedHeader<Authorization<XMatrix>>>()
-		.await
-		.map_err(|e| {
-			let msg = match e.reason() {
-				| TypedHeaderRejectionReason::Missing => "Missing Authorization header.",
-				| TypedHeaderRejectionReason::Error(_) => "Invalid X-Matrix signatures.",
-				| _ => "Unknown header-related error",
-			};
-
-			err!(Request(Forbidden(warn!("{msg}: {e}"))))
-		})?;
-
-	Ok(x_matrix)
-}
-
-async fn find_token(services: &Services, token: Option<&str>) -> Result<Token> {
-	let Some(token) = token else {
-		return Ok(Token::None);
-	};
-
-	let user_token = services.users.find_from_token(token).map_ok(Token::User);
-
-	let appservice_token = services
-		.appservice
-		.find_from_token(token)
-		.map_ok(Box::new)
-		.map_ok(Token::Appservice);
-
-	pin_mut!(user_token, appservice_token);
-	// Returns Ok if either token type succeeds, Err only if both fail
-	match select_ok([Left(user_token), Right(appservice_token)]).await {
-		| Err(e) if !e.is_not_found() => Err(e),
-		| Ok((token, _)) => Ok(token),
-		| _ => Ok(Token::Invalid),
-	}
 }

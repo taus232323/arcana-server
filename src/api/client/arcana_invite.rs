@@ -1,15 +1,18 @@
 use axum::{
+	Json,
 	extract::{Path, Query, State},
 	http::header::AUTHORIZATION,
-	Json,
 };
-use conduwuit::{Err, Result};
-use http::HeaderMap;
+use conduwuit::{Err, Error, Result};
+use conduwuit_service::{
+	admin::create_or_get_direct_room, invites::INVITE_WEB_PATH, users::AccessTokenStatus,
+};
+use http::{HeaderMap, StatusCode};
+use ruma::{
+	OwnedUserId,
+	api::error::{ErrorKind, UnknownTokenErrorData},
+};
 use serde::{Deserialize, Serialize};
-
-use conduwuit_service::{admin::create_or_get_direct_room, invites::INVITE_WEB_PATH};
-
-use super::join_room_by_id_helper;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ArcanaInviteAcceptQuery {
@@ -67,10 +70,7 @@ pub(crate) async fn create_invite(
 		return Err!(Request(MissingToken("Missing access token.")));
 	};
 
-	let (sender_user, _device_id) = services
-		.users
-		.find_from_token(&access_token)
-		.await?;
+	let sender_user = user_from_access_token(&services, &access_token).await?;
 
 	if services.users.is_suspended(&sender_user).await? {
 		return Err!(Request(UserSuspended("You cannot perform this action while suspended.")));
@@ -109,15 +109,10 @@ pub(crate) async fn accept_invite(
 		return Err!(Request(MissingToken("Missing access token.")));
 	};
 
-	let (sender_user, _device_id) = services
-		.users
-		.find_from_token(&access_token)
-		.await?;
+	let sender_user = user_from_access_token(&services, &access_token).await?;
 
 	if sender_user == token.info.inviter {
-		return Err!(Request(Forbidden(
-			"This invite cannot be accepted by the inviter."
-		)));
+		return Err!(Request(Forbidden("This invite cannot be accepted by the inviter.")));
 	}
 
 	let room_id = if let Some(room_id) = token.info.room_id.clone() {
@@ -133,15 +128,11 @@ pub(crate) async fn accept_invite(
 		.await;
 
 	if !was_joined {
-		join_room_by_id_helper(
-			&services,
-			&sender_user,
-			&room_id,
-			Some("Accepted invite".to_owned()),
-			&[],
-			&None,
-		)
-		.await?;
+		services
+			.rooms
+			.membership
+			.join_room(&sender_user, &room_id, Some("Accepted invite".to_owned()), &[])
+			.await?;
 	}
 
 	services.invites.mark_token_used(&token.token).await;
@@ -162,19 +153,14 @@ pub(crate) async fn revoke_invite(
 		return Err!(Request(MissingToken("Missing access token.")));
 	};
 
-	let (sender_user, _device_id) = services
-		.users
-		.find_from_token(&access_token)
-		.await?;
+	let sender_user = user_from_access_token(&services, &access_token).await?;
 
 	let Some(existing) = services.invites.check_token(&token).await else {
 		return Err!(Request(NotFound("Invite token not found.")));
 	};
 
 	if sender_user != existing.info.inviter {
-		return Err!(Request(Forbidden(
-			"This invite is not owned by the authenticated user."
-		)));
+		return Err!(Request(Forbidden("This invite is not owned by the authenticated user.")));
 	}
 
 	let revoked = services.invites.revoke_token(&token).await.is_some();
@@ -186,13 +172,17 @@ async fn invite_response(
 	token: conduwuit_service::invites::ValidInviteToken,
 ) -> Result<ArcanaInviteResponse> {
 	let room_name = match token.info.room_id.as_ref() {
-		Some(room_id) => services.rooms.state_accessor.get_name(room_id).await.ok(),
-		None => None,
+		| Some(room_id) => services.rooms.state_accessor.get_name(room_id).await.ok(),
+		| None => None,
 	};
 	let inviter_display_name = services.users.displayname(&token.info.inviter).await.ok();
 	let inviter_avatar_url = services.users.avatar_url(&token.info.inviter).await.ok();
 
-	let mut web_url = services.config.get_client_domain().join(INVITE_WEB_PATH).unwrap();
+	let mut web_url = services
+		.config
+		.get_client_domain()
+		.join(INVITE_WEB_PATH)
+		.unwrap();
 	web_url
 		.path_segments_mut()
 		.expect("invite URL should support path segments")
@@ -207,15 +197,37 @@ async fn invite_response(
 			avatar_url: inviter_avatar_url.map(|url| url.to_string()),
 		}),
 		target: None,
-		room: token.info.room_id.as_ref().map(|room_id| ArcanaInviteRoomResponse {
-			room_id: Some(room_id.to_string()),
-			room_name,
-			is_dm: Some(true),
-		}),
+		room: token
+			.info
+			.room_id
+			.as_ref()
+			.map(|room_id| ArcanaInviteRoomResponse {
+				room_id: Some(room_id.to_string()),
+				room_name,
+				is_dm: Some(true),
+			}),
 		web_url: Some(web_url.to_string()),
 		expires_at: None,
 		used: Some(token.info.used_at.is_some()),
 	})
+}
+
+async fn user_from_access_token(services: &crate::State, token: &str) -> Result<OwnedUserId> {
+	let Some((user_id, _device_id, status)) = services.users.find_from_token(token).await else {
+		return Err(Error::Request(
+			ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+			"Invalid access token.".into(),
+			StatusCode::UNAUTHORIZED,
+		));
+	};
+	if matches!(status, AccessTokenStatus::Expired) {
+		return Err(Error::Request(
+			ErrorKind::UnknownToken(UnknownTokenErrorData::new()),
+			"Invalid access token.".into(),
+			StatusCode::UNAUTHORIZED,
+		));
+	}
+	Ok(user_id)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

@@ -31,7 +31,14 @@ services.matrix-continuwuity = {
       # address and port are handled automatically
 
       # You can add any further configuration here, e.g.
-	  # trusted_servers = [ "matrix.org" ];
+      # trusted_servers = [ "matrix.org" ];
+
+      ## (if using well-known delegation)
+      # well_known = {
+      #   client = "https://matrix.example.com";
+      #   server = "matrix.example.com:443";
+      # }
+
     };
   };
 };
@@ -47,9 +54,16 @@ The NixOS module provides these configuration options:
 - `extraEnvironment`: Extra environment variables to pass to the Continuwuity server
 - `package`: The Continuwuity package to use, defaults to `pkgs.matrix-continuwuity`
     - You may want to override this to be from our flake, for faster updates and unstable versions:
+
     ```nix
-    package = inputs.continuwuity.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    package = inputs.continuwuity.packages.${pkgs.stdenv.hostPlatform.system}.packageName;
     ```
+
+    Where `packageName` is one of:
+    - `default`
+    - `max-perf`: Takes longer to build, but has more runtime optimizations
+    - `max-perf-haswell`: Optimized for modern CPUs, don't use if your CPU is not Haswell or later.
+
 - `admin.enable`: Whether to add the `conduwuit` binary to `PATH` for administration (enabled by default)
 - `settings`: The Continuwuity configuration
 
@@ -72,3 +86,9 @@ client = "https://matrix.example.com"
 
 You'll need to set up a reverse proxy (like NGINX or Caddy) to expose Continuwuity to the internet. You can configure your reverse proxy using NixOS options (e.g. `services.caddy`).
 See the [reverse proxy setup guide](./generic.mdx#setting-up-the-reverse-proxy) for information on correct reverse proxy configuration.
+
+Then, test that your setup works by following these [instructions](./generic.mdx#how-do-i-know-it-works).
+
+## What's next?
+
+Navigate to [Post-installation](../deploying.mdx#post-installation) for next steps.

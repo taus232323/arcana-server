@@ -1,0 +1,20 @@
+{% import "../_icons.html.j2" as icons %}
+
+<ul class="list-group">
+    {% for scope in scopes %}
+        {% match scope %}
+            {% when OAuthClientScope::ApiFullAccess %}
+                <li>
+                    {{ icons::person_circle() }}
+                    Access and control all features of your Matrix account
+                </li>
+            {% when OAuthClientScope::ServerAdministration %}
+                <li class="danger">
+                    {{ icons::house_gear() }}
+                    Access your homeserver's administrator tools
+                </li>
+            {% when other %}
+                <li><em class="negative">Missing scope description for {{ other }} (this is a bug)</em></li>
+        {% endmatch %}
+    {% endfor %}
+</ul>

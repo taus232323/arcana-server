@@ -1,0 +1,31 @@
+<div class="card">
+    {{ avatar }}
+    <div class="info">
+        {% if dehydrated %}
+            <div class="name">Dehydrated device</div>
+        {% else %}
+            <div class="name">
+                <span>
+                    {% if let Some(display_name) = display_name %}
+                        {{ display_name }}
+                    {% else %}
+                        Unknown device
+                    {% endif %}
+                </span>
+                {% if style == DeviceCardStyle::Detailed %}
+                    <span class="id">
+                        #{{ device_id }}
+                    </span>
+                {% endif %}
+            </div>
+            <div>
+                Last active {{ last_active }}
+            </div>
+            <div>
+            {% if style != DeviceCardStyle::Detailed %}
+                <a href="{{ crate::ROUTE_PREFIX }}/account/device/{{ device_id | urlencode_strict }}/">Details</a>
+            {% endif %}
+            </div>
+        {% endif %}
+    </div>
+</div>

@@ -3,17 +3,14 @@ mod remote;
 use std::sync::Arc;
 
 use conduwuit::{
-	Err, Event, Result, err,
+	Err, Result, err,
 	utils::{ReadyExt, stream::TryIgnore},
 };
 use database::{Deserialized, Ignore, Interfix, Map};
-use futures::{Stream, StreamExt, TryFutureExt};
+use futures::{Stream, StreamExt};
 use ruma::{
-	OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, UserId,
-	events::{
-		StateEventType,
-		room::power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent},
-	},
+	OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
+	RoomOrAliasId, UserId, events::StateEventType,
 };
 
 use crate::{Dep, admin, appservice, appservice::RegistrationInfo, globals, rooms, sending};
@@ -164,8 +161,8 @@ impl Service {
 			.server_is_ours(room_alias.server_name());
 
 		if !server_is_ours {
-			// TODO: The spec advises servers may cache remote room aliases temporarily.
-			// We might want to look at doing that.
+			// TODO: The spec advises servers may cache remote room aliases
+			// temporarily. We might want to look at doing that.
 			return self.remote_resolve(room_alias).await;
 		}
 
@@ -179,7 +176,6 @@ impl Service {
 				.services
 				.state_cache
 				.room_servers(&room_id)
-				.map(ToOwned::to_owned)
 				.collect()
 				.await;
 			return Ok((room_id, servers));
@@ -197,22 +193,22 @@ impl Service {
 	pub fn local_aliases_for_room<'a>(
 		&'a self,
 		room_id: &'a RoomId,
-	) -> impl Stream<Item = &'a RoomAliasId> + Send + 'a {
+	) -> impl Stream<Item = OwnedRoomAliasId> + Send + 'a {
 		let prefix = (room_id, Interfix);
 		self.db
 			.aliasid_alias
 			.stream_prefix(&prefix)
 			.ignore_err()
-			.map(|(_, alias): (Ignore, &RoomAliasId)| alias)
+			.map(|(_, alias): (Ignore, OwnedRoomAliasId)| alias)
 	}
 
 	#[tracing::instrument(skip(self), level = "debug")]
-	pub fn all_local_aliases(&self) -> impl Stream<Item = (&RoomId, &str)> + Send + '_ {
+	pub fn all_local_aliases(&self) -> impl Stream<Item = (OwnedRoomId, &str)> + Send + '_ {
 		self.db
 			.alias_roomid
 			.stream()
 			.ignore_err()
-			.map(|(alias_localpart, room_id): (&str, &RoomId)| (room_id, alias_localpart))
+			.map(|(alias_localpart, room_id): (&str, OwnedRoomId)| (room_id, alias_localpart))
 	}
 
 	async fn user_can_remove_alias(&self, alias: &RoomAliasId, user_id: &UserId) -> Result<bool> {
@@ -235,35 +231,16 @@ impl Service {
 			return Ok(true);
 		}
 
-		// Checking whether the user is able to change canonical aliases of the room
-		if let Ok(power_levels) = self
+		// Checking whether the user is able to change canonical aliases of the
+		// room
+		let can_change_canonical_alias = self
 			.services
 			.state_accessor
-			.room_state_get_content::<RoomPowerLevelsEventContent>(
-				&room_id,
-				&StateEventType::RoomPowerLevels,
-				"",
-			)
-			.map_ok(RoomPowerLevels::from)
+			.get_room_power_levels(&room_id)
 			.await
-		{
-			return Ok(
-				power_levels.user_can_send_state(user_id, StateEventType::RoomCanonicalAlias)
-			);
-		}
+			.user_can_send_state(user_id, StateEventType::RoomCanonicalAlias);
 
-		// If there is no power levels event, only the room creator can change
-		// canonical aliases
-		if let Ok(event) = self
-			.services
-			.state_accessor
-			.room_state_get(&room_id, &StateEventType::RoomCreate, "")
-			.await
-		{
-			return Ok(event.sender() == user_id);
-		}
-
-		Err!(Database("Room has no m.room.create event"))
+		Ok(can_change_canonical_alias)
 	}
 
 	async fn who_created_alias(&self, alias: &RoomAliasId) -> Result<OwnedUserId> {
@@ -292,18 +269,26 @@ impl Service {
 	) -> Result<Option<OwnedRoomId>> {
 		use ruma::api::appservice::query::query_room_alias;
 
-		for appservice in self.services.appservice.read().await.values() {
-			if appservice.aliases.is_match(room_alias.as_str())
-				&& matches!(
-					self.services
-						.sending
-						.send_appservice_request(
-							appservice.registration.clone(),
-							query_room_alias::v1::Request { room_alias: room_alias.to_owned() },
-						)
-						.await,
-					Ok(Some(_opt_result))
-				) {
+		let matching_appservices: Vec<_> = self
+			.services
+			.appservice
+			.read()
+			.values()
+			.filter(|appservice| appservice.aliases.is_match(room_alias.as_str()))
+			.cloned()
+			.collect();
+
+		for appservice in matching_appservices {
+			if matches!(
+				self.services
+					.sending
+					.send_appservice_request(
+						appservice.registration.clone(),
+						query_room_alias::v1::Request::new(room_alias.to_owned()),
+					)
+					.await,
+				Ok(Some(_opt_result))
+			) {
 				return self
 					.resolve_local_alias(room_alias)
 					.await
@@ -315,10 +300,10 @@ impl Service {
 		Ok(None)
 	}
 
-	pub async fn appservice_checks(
+	pub fn appservice_checks(
 		&self,
 		room_alias: &RoomAliasId,
-		appservice_info: &Option<RegistrationInfo>,
+		appservice_info: Option<&RegistrationInfo>,
 	) -> Result<()> {
 		if !self
 			.services
@@ -332,12 +317,7 @@ impl Service {
 			if !info.aliases.is_match(room_alias.as_str()) {
 				return Err!(Request(Exclusive("Room alias is not in namespace.")));
 			}
-		} else if self
-			.services
-			.appservice
-			.is_exclusive_alias(room_alias)
-			.await
-		{
+		} else if self.services.appservice.is_exclusive_alias(room_alias) {
 			return Err!(Request(Exclusive("Room alias reserved by appservice.")));
 		}
 

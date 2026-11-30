@@ -9,9 +9,9 @@ use tokio::sync::Mutex;
 
 use crate::{
 	account_data, admin, announcements, antispam, appservice, client, config, emergency,
-	federation, firstrun, globals, key_backups, mailer,
-	invites, manager::Manager,
-	media, moderation, password_reset, presence, pusher, registration_tokens, resolver, rooms,
+	federation, firstrun, globals, invites, key_backups, mailer,
+	manager::Manager,
+	media, moderation, oauth, oidc, presence, pusher, registration_tokens, rendezvous, rooms,
 	sending, server_keys,
 	service::{self, Args, Map, Service},
 	sync, threepid, transactions, uiaa, users,
@@ -28,12 +28,13 @@ pub struct Services {
 	pub key_backups: Arc<key_backups::Service>,
 	pub media: Arc<media::Service>,
 	pub invites: Arc<invites::Service>,
-	pub password_reset: Arc<password_reset::Service>,
+	pub oauth: Arc<oauth::Service>,
+	pub oidc: Arc<oidc::Service>,
 	pub mailer: Arc<mailer::Service>,
 	pub presence: Arc<presence::Service>,
 	pub pusher: Arc<pusher::Service>,
 	pub registration_tokens: Arc<registration_tokens::Service>,
-	pub resolver: Arc<resolver::Service>,
+	pub rendezvous: Arc<rendezvous::Service>,
 	pub rooms: rooms::Service,
 	pub federation: Arc<federation::Service>,
 	pub firstrun: Arc<firstrun::Service>,
@@ -71,14 +72,13 @@ impl Services {
 			}};
 		}
 
-		Ok(Arc::new(Self {
+		let services = Arc::new(Self {
 			// firstrun service should be built first so other services
 			// can check first-run state
 			firstrun: build!(firstrun::Service),
 			account_data: build!(account_data::Service),
 			admin: build!(admin::Service),
 			appservice: build!(appservice::Service),
-			resolver: build!(resolver::Service),
 			client: build!(client::Service),
 			config: build!(config::Service),
 			emergency: build!(emergency::Service),
@@ -86,28 +86,31 @@ impl Services {
 			key_backups: build!(key_backups::Service),
 			media: build!(media::Service),
 			invites: build!(invites::Service),
-			password_reset: build!(password_reset::Service),
+			oauth: build!(oauth::Service),
+			oidc: build!(oidc::Service),
 			mailer: build!(mailer::Service),
 			presence: build!(presence::Service),
 			pusher: build!(pusher::Service),
 			registration_tokens: build!(registration_tokens::Service),
+			rendezvous: build!(rendezvous::Service),
 			rooms: rooms::Service {
 				alias: build!(rooms::alias::Service),
 				auth_chain: build!(rooms::auth_chain::Service),
 				directory: build!(rooms::directory::Service),
 				event_handler: build!(rooms::event_handler::Service),
 				lazy_loading: build!(rooms::lazy_loading::Service),
+				membership: build!(rooms::membership::Service),
 				metadata: build!(rooms::metadata::Service),
 				outlier: build!(rooms::outlier::Service),
 				pdu_metadata: build!(rooms::pdu_metadata::Service),
 				read_receipt: build!(rooms::read_receipt::Service),
 				search: build!(rooms::search::Service),
 				short: build!(rooms::short::Service),
-				spaces: build!(rooms::spaces::Service),
 				state: build!(rooms::state::Service),
 				state_accessor: build!(rooms::state_accessor::Service),
 				state_cache: build!(rooms::state_cache::Service),
 				state_compressor: build!(rooms::state_compressor::Service),
+				summary: build!(rooms::summary::Service),
 				threads: build!(rooms::threads::Service),
 				timeline: build!(rooms::timeline::Service),
 				typing: build!(rooms::typing::Service),
@@ -129,7 +132,11 @@ impl Services {
 			service,
 			server,
 			db,
-		}))
+		});
+
+		services.register_metrics();
+
+		Ok(services)
 	}
 
 	pub async fn start(self: &Arc<Self>) -> Result<Arc<Self>> {
@@ -139,16 +146,11 @@ impl Services {
 		super::migrations::migrations(self)
 			.await
 			.inspect_err(|e| error!("Migrations failed: {e}"))?;
-		self.manager
-			.lock()
-			.await
-			.insert(Manager::new(self))
-			.clone()
-			.start()
-			.await?;
+		let manager = self.manager.lock().await.insert(Manager::new(self)).clone();
+		manager.start().await?;
 
-		// reset dormant online/away statuses to offline, and set the server user as
-		// online
+		// reset dormant online/away statuses to offline, and set the server
+		// user as online
 		if self.server.config.allow_local_presence {
 			self.presence.unset_all_presence().await;
 			_ = self
@@ -174,7 +176,8 @@ impl Services {
 		}
 
 		self.interrupt();
-		if let Some(manager) = self.manager.lock().await.as_ref() {
+		let manager = self.manager.lock().await.clone();
+		if let Some(manager) = manager {
 			manager.stop().await;
 		}
 
@@ -184,7 +187,8 @@ impl Services {
 	}
 
 	pub async fn poll(&self) -> Result<()> {
-		if let Some(manager) = self.manager.lock().await.as_ref() {
+		let manager = self.manager.lock().await.clone();
+		if let Some(manager) = manager {
 			return manager.poll().await;
 		}
 
