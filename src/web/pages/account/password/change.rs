@@ -1,4 +1,4 @@
-use axum::{Extension, Router, extract::State, routing::on};
+use axum::{Extension, Router, extract::State, response::Redirect, routing::on};
 use conduwuit_service::{mailer::messages, users::HashedPassword};
 use lettre::message::Mailbox;
 use ruma::{ClientSecret, OwnedClientSecret, OwnedSessionId, OwnedUserId, UserId};
@@ -7,7 +7,7 @@ use tower_sessions::Session;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-	WebError,
+	ROUTE_PREFIX, WebError,
 	extract::PostForm,
 	form,
 	pages::{
@@ -110,15 +110,13 @@ async fn route_change_password(
 	let body = if let Some(form) = form {
 		match begin_password_change(&services, &user_id, form).await {
 			| Ok(pending) => {
-				let email = pending.email.clone();
 				session_store
 					.insert(PENDING_PASSWORD_CHANGE_KEY, pending)
 					.await
 					.expect("should be able to serialize pending password change");
-				ChangePasswordBody::CodePending {
-					email,
-					form: ChangePasswordCodeForm::build(context.clone()),
-				}
+				return response!(Redirect::to(&format!(
+					"{ROUTE_PREFIX}/account/password/change/validate"
+				)));
 			},
 			| Err(errors) =>
 				ChangePasswordBody::Form(ChangePasswordForm::with_errors(context.clone(), errors)),

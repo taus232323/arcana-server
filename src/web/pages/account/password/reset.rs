@@ -1,4 +1,4 @@
-use axum::{Extension, Router, extract::State, routing::on};
+use axum::{Extension, Router, extract::State, response::Redirect, routing::on};
 use conduwuit_core::warn;
 use conduwuit_service::{
 	mailer::messages, threepid::session::ValidationSessions, users::HashedPassword,
@@ -10,7 +10,7 @@ use tower_sessions::Session;
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-	WebError,
+	ROUTE_PREFIX, WebError,
 	extract::PostForm,
 	form,
 	pages::{
@@ -121,12 +121,9 @@ async fn route_reset_password(
 		.await
 		.expect("should be able to serialize pending password reset");
 
-	response!(ResetPasswordValidate::new(
-		context,
-		ResetPasswordValidateBody::ValidationPending {
-			form: ResetPasswordForm::build(context.clone()),
-		},
-	))
+	response!(Redirect::to(&format!(
+		"{ROUTE_PREFIX}/account/password/reset/validate"
+	)))
 }
 
 template! {

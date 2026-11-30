@@ -137,6 +137,22 @@ async fn route_register(
 		return response!(Redirect::to(&LoginTarget::Account.target_path()));
 	}
 
+	let FlowStatus {
+		trusted: trusted_flow_status,
+		untrusted: untrusted_flow_status,
+	} = services.uiaa.registration_flow_status().await;
+
+	if matches!(trusted_flow_status, TrustedFlowStatus::Unavailable)
+		&& matches!(untrusted_flow_status, UntrustedFlowStatus::Unavailable)
+	{
+		return response!(Register::new(
+			context,
+			services.globals.server_name().to_owned(),
+			is_first_run,
+			RegisterBody::Unavailable
+		));
+	}
+
 	let validation_errors = if let Some(form) = form {
 		match form.validate() {
 			| Ok(()) => {
@@ -160,22 +176,6 @@ async fn route_register(
 	} else {
 		ValidationErrors::new()
 	};
-
-	let FlowStatus {
-		trusted: trusted_flow_status,
-		untrusted: untrusted_flow_status,
-	} = services.uiaa.registration_flow_status().await;
-
-	if matches!(trusted_flow_status, TrustedFlowStatus::Unavailable)
-		&& matches!(untrusted_flow_status, UntrustedFlowStatus::Unavailable)
-	{
-		return response!(Register::new(
-			context,
-			services.globals.server_name().to_owned(),
-			services.firstrun.is_first_run(),
-			RegisterBody::Unavailable
-		));
-	}
 
 	if query.username.is_some() && query.flow.is_none() {
 		return response!(WebError::BadRequest(
@@ -558,8 +558,15 @@ async fn complete_registration(
 ) -> Result<Redirect> {
 	services
 		.users
-		.create_local_account(&user_id, Some(password_hash), email, Some(client), None)
+		.create_local_account(&user_id, Some(password_hash), None, Some(client), None)
 		.await?;
+
+	if let Some(email) = email {
+		services
+			.threepid
+			.associate_localpart_email(user_id.localpart(), &email)
+			.await?;
+	}
 
 	if let Some(registration_token) = registration_token {
 		services
